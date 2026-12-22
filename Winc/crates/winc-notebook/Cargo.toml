@@ -1,0 +1,16 @@
+[package]
+name = "winc-notebook"
+description = "Jupyter Notebook（.ipynb，nbformat v4）的只读数据模型、解析与输出整理，不含界面"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+winc-config.workspace = true
+winc-preview.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,44 @@
+=== fmt ===
+FMT_EXIT=0
+=== test notebook+editor ===
+
+---- git::tests::history::partial_commits_failed_commits_and_missing_contents stdout ----
+
+thread 'git::tests::history::partial_commits_failed_commits_and_missing_contents' (13308) panicked at crates\winc-editor\src\git\tests\history.rs:159:5:
+assertion `left == right` failed
+  left: Some([49, 13, 10])
+ right: Some([49, 10])
+
+---- git::sync::tests::an_untracked_file_in_the_way_stops_the_pull_without_losing_changes stdout ----
+
+thread 'git::sync::tests::an_untracked_file_in_the_way_stops_the_pull_without_losing_changes' (3500) panicked at crates\winc-editor\src\git\sync\tests.rs:241:5:
+assertion `left == right` failed
+  left: "one\r\ntwo\r\nTHREE\r\n"
+ right: "one\ntwo\nTHREE\n"
+
+---- git::tests::untrusted_repository_commands_do_not_run stdout ----
+
+thread 'git::tests::untrusted_repository_commands_do_not_run' (9732) panicked at crates\winc-editor\src\git\tests.rs:402:5:
+assertion `left == right` failed
+  left: Some([104, 105, 13, 10])
+ right: Some([104, 105, 10])
+
+---- git::sync::tests::rebase_pulls_and_syncs_carry_uncommitted_changes stdout ----
+
+thread 'git::sync::tests::rebase_pulls_and_syncs_carry_uncommitted_changes' (7484) panicked at crates\winc-editor\src\git\sync\tests.rs:220:5:
+assertion `left == right` failed
+  left: "ONE\r\ntwo\r\nTHREE\r\n"
+ right: "ONE\ntwo\nTHREE\n"
+
+
+failures:
+    git::commit::tests::restore_from_restores_single_file_to_worktree_without_staging
+    git::sync::tests::an_untracked_file_in_the_way_stops_the_pull_without_losing_changes
+    git::sync::tests::rebase_pulls_and_syncs_carry_uncommitted_changes
+    git::tests::history::partial_commits_failed_commits_and_missing_contents
+    git::tests::untrusted_repository_commands_do_not_run
+
+test result: FAILED. 204 passed; 5 failed; 3 ignored; 0 measured; 0 filtered out; finished in 9.27s
+
+error: test failed, to rerun pass `-p winc-editor --lib`
+TEST_EXIT=101
