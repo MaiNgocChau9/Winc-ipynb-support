@@ -75,6 +75,7 @@ impl App {
             Setting::PreviewOnClick => self.config.preview_on_click == Some(true),
             Setting::RemoteImages => self.config.markdown_remote_images != Some(false),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables == Some(true),
+            Setting::NotebookFullWidth => self.config.notebook_full_width == Some(true),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers != Some(false),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks == Some(true),
             Setting::MarkdownFrontVertical => self.config.markdown_front_vertical == Some(true),
@@ -253,6 +254,10 @@ impl App {
             Setting::PreviewOnClick => self.config.preview_on_click = Some(on),
             Setting::RemoteImages => self.config.markdown_remote_images = Some(on),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables = Some(on),
+            Setting::NotebookFullWidth => {
+                self.config.notebook_full_width = Some(on);
+                self.relayout();
+            }
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers = Some(on),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks = Some(on),
             Setting::MarkdownFrontVertical => self.config.markdown_front_vertical = Some(on),

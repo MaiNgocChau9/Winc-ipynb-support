@@ -39,8 +39,8 @@ use crate::app::preview::images::system_glyphs;
 use crate::app::preview::markdown::laid::body_size;
 use crate::app::preview::notebook::edit::CellEdit;
 use crate::app::preview::notebook::{
-    CellContent, CodeLine, ImageKey, LaidCell, LaidOutput, NotebookButton, NotebookCache,
-    OutputKind, Prose,
+    CachedOutput, CellContent, CodeLine, ImageKey, LaidCell, LaidOutput, NotebookButton,
+    NotebookCache, OutputKind, Prose,
 };
 use crate::icons::{self, Direction, Icon};
 
@@ -80,7 +80,7 @@ const MAX_IMAGE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// 图片输出与附件左侧的合成路径前缀（不会与真实文件路径相同）。
 const ATTACHMENT_PREFIX: &str = "\u{1}notebook-attachment:";
 /// 右侧竖向操作栏的宽度。
-const RAIL_W: f32 = 36.0;
+pub(crate) const RAIL_W: f32 = 36.0;
 /// 操作栏按钮的边长。
 const RAIL_BTN: f32 = 26.0;
 /// 解释器列表中每行的高度。
@@ -261,30 +261,54 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
             PAGE_PAD_NARROW
         };
         let available = (content.w - page_pad * 2.0).max(1.0);
-        let total = available.min(MAX_WIDTH);
+        let total = if app.config.notebook_full_width == Some(true) {
+            available
+        } else {
+            available.min(MAX_WIDTH)
+        };
         let gutter = GUTTER.min((total * 0.18).max(32.0_f32.min(total * 0.3)));
         let card_width = (total - gutter).max(1.0).floor();
-        // 卡片左边缘相对区域左边缘的位置。
-        let content_left = ((content.w - (card_width + gutter)) / 2.0).max(0.0).round() + gutter;
+        // 卡片左边缘相对区域左边缘的位置：按卡片本身居中，左右两侧留白相等；
+        // 窄窗口里至少给左侧运行按钮留出位置。
+        let content_left = ((content.w - card_width) / 2.0)
+            .max(gutter / 2.0 + 12.0)
+            .round();
         let style = style_hash(p);
         let edit_cell = app.preview.notebook.edit.as_ref().map(|edit| edit.cell);
         let live_version = app.preview.notebook.live_version;
         let ui = ui_state_hash(app);
-        let stale = app.preview.notebook.cache.as_ref().is_none_or(|cache| {
+        // 宽度、字号、配色、界面状态变化必须重建整份排版；仅编辑格或内核输出版本变化时，
+        // 其余单元格可沿用旧排版，只重排受影响的单元格。
+        let structural_stale = app.preview.notebook.cache.as_ref().is_none_or(|cache| {
             cache.doc != doc_id
                 || !Arc::ptr_eq(&cache.notebook, &notebook)
                 || (cache.width - card_width).abs() > 0.01
-                || (cache.content_left - content_left).abs() > 0.01
                 || (cache.base - base).abs() > 0.01
                 || cache.style != style
-                || cache.edit_cell != edit_cell
-                || cache.live_version != live_version
                 || cache.ui != ui
         });
+        let stale = structural_stale
+            || app.preview.notebook.cache.as_ref().is_some_and(|cache| {
+                cache.edit_cell != edit_cell || cache.live_version != live_version
+            });
         if stale {
-            // 先释放旧排版和按旧宽度画好的图片，再建新排版，避免两份同时留在内存里。
-            app.preview.notebook.cache = None;
-            app.preview.notebook.images.clear();
+            // 只有文档/解析结果/运行输出版本变了才清图片缓存；宽度、字号、配色变化时
+            // 保留已解码的图片，动画里逐帧改宽度时不用反复解码。
+            let images_stale = app.preview.notebook.cache.as_ref().is_none_or(|cache| {
+                cache.doc != doc_id
+                    || !Arc::ptr_eq(&cache.notebook, &notebook)
+                    || cache.live_version != live_version
+            });
+            let previous = if structural_stale {
+                // 先释放旧排版，再建新排版，避免两份同时留在内存里。
+                app.preview.notebook.cache = None;
+                if images_stale {
+                    app.preview.notebook.images.clear();
+                }
+                None
+            } else {
+                app.preview.notebook.cache.take()
+            };
             let editing_source = app
                 .preview
                 .notebook
@@ -295,6 +319,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
             let collapsed = app.preview.notebook.outputs_collapsed.clone();
             let expanded = app.preview.notebook.outputs_expanded.clone();
             let mut memo = std::mem::take(&mut app.preview.notebook.memo);
+            let mut output_cache = std::mem::take(&mut app.preview.notebook.outputs);
             let built = build_cache(
                 &mut memo,
                 frame,
@@ -316,8 +341,11 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
                 &expanded,
                 ui,
                 gutter,
+                &mut output_cache,
+                previous,
             );
             app.preview.notebook.memo = memo;
+            app.preview.notebook.outputs = output_cache;
             app.preview.notebook.kernel.running = running;
             app.preview.notebook.cache = Some(built);
         }
@@ -326,7 +354,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
             app.preview.notebook.layout.max_scroll = max_scroll;
             let scroll = app.preview.notebook.scroll.clamp(0.0, max_scroll);
             app.preview.notebook.scroll = scroll;
-            if let Some(cache) = app.preview.notebook.cache.take() {
+            if let Some(mut cache) = app.preview.notebook.cache.take() {
+                // 卡片宽度未变时只更新水平偏移（侧栏动画、窗口缩放），不必重排整份笔记本。
+                cache.content_left = content_left;
                 draw_cache(app, frame, p, &cache, scroll as f32, content, base);
                 app.preview.notebook.cache = Some(cache);
             }
@@ -860,6 +890,8 @@ fn build_cache(
     expanded_outputs: &HashSet<usize>,
     ui: u64,
     gutter: f32,
+    output_cache: &mut Vec<Option<Vec<CachedOutput>>>,
+    previous: Option<NotebookCache>,
 ) -> NotebookCache {
     memo.prepare(winc_typeset::memo_key(|h| {
         base.to_bits().hash(h);
@@ -871,9 +903,32 @@ fn build_cache(
     let prose_width = (card_width - CARD_PAD * 2.0).max(1.0);
     let line_h = code_line_h(base);
     let compact_limit = OUT_COMPACT_LINES * line_h;
+    let running_cell = running.map(|(cell, _)| cell);
+    // 沿用旧排版时，只有正在编辑过、正在运行或刚运行完的单元格需要重排。
+    let (mut previous, mut changed): (Vec<Option<LaidCell>>, Vec<usize>) = match previous {
+        Some(prev) => {
+            let changed: Vec<usize> = prev
+                .edit_cell
+                .into_iter()
+                .chain(prev.running_cell)
+                .collect();
+            (prev.cells.into_iter().map(Some).collect(), changed)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    changed.extend(editing);
+    changed.extend(running_cell);
     let mut cells = Vec::with_capacity(notebook.cells.len());
     let mut top = PAD_TOP;
     for (index, cell) in notebook.cells.iter().enumerate() {
+        if !changed.contains(&index)
+            && let Some(old) = previous.get_mut(index).and_then(Option::take)
+        {
+            let height = old.height;
+            cells.push(LaidCell { top, ..old });
+            top += height + CELL_GAP;
+            continue;
+        }
         // 折叠的单元格只显示一行说明。
         if cell.is_collapsed() {
             let height = CARD_PAD * 2.0 + ui_line_h(base);
@@ -992,12 +1047,27 @@ fn build_cache(
                 let expanded = expanded_outputs.contains(&index);
                 let mut outputs = Vec::new();
                 if !hidden {
-                    for output in cell_outputs {
-                        let is_error = matches!(output, Output::Error { .. });
-                        let rendered = render_output(output, &limits);
+                    let old_outputs = output_cache
+                        .get_mut(index)
+                        .and_then(Option::take)
+                        .unwrap_or_default();
+                    let mut cached = Vec::with_capacity(cell_outputs.len());
+                    for (at, output) in cell_outputs.iter().enumerate() {
+                        let hit = old_outputs.get(at).filter(|entry| entry.output == *output);
+                        let rendered = match hit {
+                            Some(entry) => entry.rendered.clone(),
+                            None => render_output(output, &limits),
+                        };
+                        let cached_picture = hit.and_then(|entry| entry.picture.clone());
                         if rendered.is_empty() {
+                            let truncated = rendered.truncated;
+                            cached.push(CachedOutput {
+                                output: output.clone(),
+                                rendered,
+                                picture: cached_picture,
+                            });
                             // 只有过大的图片被舍弃时仍留一行说明。
-                            if rendered.truncated {
+                            if truncated {
                                 outputs.push(LaidOutput {
                                     height: note_extra(base, true),
                                     truncated: true,
@@ -1007,29 +1077,46 @@ fn build_cache(
                             }
                             continue;
                         }
-                        let Some(kind) = lay_output(
-                            rendered.content,
+                        let truncated = rendered.truncated;
+                        let is_error = matches!(output, Output::Error { .. });
+                        let kind = lay_output(
+                            rendered.content.clone(),
                             (box_width - 20.0).max(1.0),
                             base,
                             p,
                             frame,
                             &mut memo,
                             base_dir.as_deref(),
-                        ) else {
+                            cached_picture,
+                        );
+                        let picture = kind.as_ref().and_then(|kind| match kind {
+                            OutputKind::Image { picture, .. } => Some(Arc::clone(picture)),
+                            _ => None,
+                        });
+                        cached.push(CachedOutput {
+                            output: output.clone(),
+                            rendered,
+                            picture,
+                        });
+                        let Some(kind) = kind else {
                             continue;
                         };
                         let mut height =
-                            output_body_height(&kind, base) + note_extra(base, rendered.truncated);
+                            output_body_height(&kind, base) + note_extra(base, truncated);
                         if is_error {
                             height += 6.0;
                         }
                         outputs.push(LaidOutput {
                             height,
-                            truncated: rendered.truncated,
+                            truncated,
                             kind,
                             error: is_error,
                         });
                     }
+                    if index >= output_cache.len() {
+                        output_cache.resize_with(index + 1, || None);
+                    }
+                    output_cache[index] = Some(cached);
                 }
                 let has_outputs = !outputs.is_empty() || (hidden && !cell_outputs.is_empty());
                 let (outputs_hidden, outputs_height, outputs_clipped) = if !has_outputs {
@@ -1099,6 +1186,7 @@ fn build_cache(
         });
         top += height + CELL_GAP;
     }
+    output_cache.truncate(notebook.cells.len());
     let height = if cells.is_empty() {
         PAD_TOP + ui_line_h(base) + PAD_BOTTOM
     } else {
@@ -1112,6 +1200,7 @@ fn build_cache(
         style,
         edit_cell: editing,
         live_version,
+        running_cell,
         ui,
         cells,
         height,
@@ -1138,6 +1227,67 @@ fn digits(n: usize) -> usize {
         count += 1;
     }
     count
+}
+
+/// 在单元格源码上画出查找命中（画在选区与文字下面）：当前命中用 `current_color`。
+#[allow(clippy::too_many_arguments)]
+fn draw_find_highlights(
+    frame: &mut Frame<'_>,
+    find: &crate::app::preview::notebook::find::NotebookFind,
+    cell: usize,
+    source: &str,
+    origin: (f32, f32),
+    clip: Rect,
+    cell_w: f32,
+    line_h: f32,
+    match_color: Color,
+    current_color: Color,
+) {
+    let matches = find.matches_in_cell(cell);
+    if matches.is_empty() || source.is_empty() || clip.h <= 0.0 || clip.w <= 0.0 {
+        return;
+    }
+    let current = find.current_match();
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let locate = |at: usize| -> (usize, usize) {
+        let at = at.min(source.len());
+        let line = starts
+            .partition_point(|&start| start <= at)
+            .saturating_sub(1);
+        let line_start = starts.get(line).copied().unwrap_or(0);
+        (line, source[line_start..at].chars().count())
+    };
+    let line_chars = |line: usize| -> usize {
+        let start = starts.get(line).copied().unwrap_or(0);
+        let end = starts
+            .get(line + 1)
+            .map_or(source.len(), |&next| next.saturating_sub(1))
+            .min(source.len());
+        source[start..end].chars().count()
+    };
+    for m in matches {
+        let color = if current == Some(*m) {
+            current_color
+        } else {
+            match_color
+        };
+        let (start_line, start_col) = locate(m.start);
+        let (end_line, end_col) = locate(m.end);
+        for line in start_line..=end_line {
+            let from = if line == start_line { start_col } else { 0 };
+            let to = if line == end_line {
+                end_col
+            } else {
+                line_chars(line)
+            };
+            let x = origin.0 + from as f32 * cell_w;
+            let y = origin.1 + line as f32 * line_h;
+            let w = (to.saturating_sub(from) as f32 * cell_w).max(1.5);
+            frame.rect_clipped(Rect::new(x, y, w, line_h), 0.0, color, clip);
+        }
+    }
 }
 
 /// 在正在编辑的单元格上画选区（画在文字下面）。`origin` 是源码第一行第一个字符的左上位置（逻辑像素）。
@@ -1230,6 +1380,7 @@ fn code_background(p: &Palette) -> Color {
 }
 
 /// 排版一个输出（已渲染成内容），返回可绘制的内容。
+#[allow(clippy::too_many_arguments)]
 fn lay_output(
     content: Content,
     width: f32,
@@ -1238,6 +1389,7 @@ fn lay_output(
     frame: &mut Frame<'_>,
     memo: &mut Memo,
     base_dir: Option<&std::path::Path>,
+    cached_picture: Option<Arc<Picture>>,
 ) -> Option<OutputKind> {
     let empty_slots: HashMap<PathBuf, ImageSlot> = HashMap::new();
     let no_path = |_: &str| -> Option<PathBuf> { None };
@@ -1266,19 +1418,24 @@ fn lay_output(
             &no_path,
         ))),
         Content::Image { data, .. } => {
-            let picture = winc_preview::image::load_bytes(&data).ok()?;
+            let picture = match cached_picture {
+                Some(picture) => picture,
+                None => Arc::new(winc_preview::image::load_bytes(&data).ok()?),
+            };
             Some(image_output(picture, width))
         }
-        Content::Svg(text) => match winc_preview::svg::load(&text, base_dir, Some(system_glyphs()))
-        {
-            Ok(picture) => Some(image_output(picture, width)),
-            Err(_) => Some(OutputKind::Json(text)),
+        Content::Svg(text) => match cached_picture {
+            Some(picture) => Some(image_output(picture, width)),
+            None => match winc_preview::svg::load(&text, base_dir, Some(system_glyphs())) {
+                Ok(picture) => Some(image_output(Arc::new(picture), width)),
+                Err(_) => Some(OutputKind::Json(text)),
+            },
         },
     }
 }
 
 /// 把解码好的图片整理成按 `width` 以内、高度不超过 [`MAX_IMAGE_HEIGHT`] 显示的输出。
-fn image_output(picture: Picture, width: f32) -> OutputKind {
+fn image_output(picture: Arc<Picture>, width: f32) -> OutputKind {
     let density = picture.density.max(1) as f32;
     let natural_w = (picture.width.max(1) as f32 / density).max(1.0);
     let natural_h = (picture.height.max(1) as f32 / density).max(1.0);
@@ -1289,7 +1446,7 @@ fn image_output(picture: Picture, width: f32) -> OutputKind {
     let w = (natural_w * scale).max(1.0).round();
     let h = (natural_h * scale).max(1.0).round();
     OutputKind::Image {
-        picture: Arc::new(picture),
+        picture,
         width: w,
         height: h,
     }
@@ -1545,6 +1702,18 @@ fn draw_cache(
                 let clip =
                     Rect::new(inner_left, y + CARD_PAD, inner_w, prose.height).intersect(card_clip);
                 if let Some(edit) = editing.as_ref().filter(|edit| edit.cell == ci) {
+                    draw_find_highlights(
+                        frame,
+                        &app.preview.notebook.find,
+                        ci,
+                        &edit.text,
+                        (inner_left, y + CARD_PAD),
+                        clip,
+                        cell_w,
+                        line_h,
+                        p.search_match,
+                        p.search_current,
+                    );
                     draw_edit_selection(
                         frame,
                         edit,
@@ -1585,6 +1754,25 @@ fn draw_cache(
                 );
                 let text_left = box_rect.x + CODE_PAD_X;
                 let text_w = (box_rect.w - CODE_PAD_X * 2.0).max(1.0);
+                let find_source = editing
+                    .as_ref()
+                    .filter(|edit| edit.cell == ci)
+                    .map(|edit| edit.text.as_str())
+                    .or_else(|| cache.notebook.cells.get(ci).map(|c| c.source.as_str()));
+                if let Some(source) = find_source {
+                    draw_find_highlights(
+                        frame,
+                        &app.preview.notebook.find,
+                        ci,
+                        source,
+                        (text_left, box_rect.y + CODE_PAD_Y),
+                        card_clip,
+                        cell_w,
+                        line_h,
+                        p.search_match,
+                        p.search_current,
+                    );
+                }
                 if let Some(edit) = editing.as_ref().filter(|edit| edit.cell == ci) {
                     draw_edit_selection(
                         frame,
@@ -1737,9 +1925,29 @@ fn draw_cache(
                 let text_w = (box_rect.w - CODE_PAD_X * 2.0).max(1.0);
                 let lines_clip =
                     Rect::new(text_left, text_top, text_w, lines_h).intersect(card_clip);
+                let num_w = digits(lines.len().max(1)) as f32 * cell_w + 12.0;
+                let text_origin = (text_left + num_w, text_top);
+                let find_source = editing
+                    .as_ref()
+                    .filter(|edit| edit.cell == ci)
+                    .map(|edit| edit.text.as_str())
+                    .or_else(|| cache.notebook.cells.get(ci).map(|c| c.source.as_str()));
+                if let Some(source) = find_source {
+                    draw_find_highlights(
+                        frame,
+                        &app.preview.notebook.find,
+                        ci,
+                        source,
+                        text_origin,
+                        lines_clip,
+                        cell_w,
+                        line_h,
+                        p.search_match,
+                        p.search_current,
+                    );
+                }
                 if let Some(edit) = editing.as_ref().filter(|edit| edit.cell == ci) {
-                    let num_w = digits(lines.len().max(1)) as f32 * cell_w + 12.0;
-                    let origin = (text_left + num_w, text_top);
+                    let origin = text_origin;
                     draw_edit_selection(
                         frame,
                         edit,
@@ -1875,8 +2083,7 @@ fn draw_cache(
                 }
                 // 正在编辑时的光标（画在文字上面）。
                 if let Some(edit) = editing.as_ref().filter(|edit| edit.cell == ci) {
-                    let num_w = digits(lines.len().max(1)) as f32 * cell_w + 12.0;
-                    let origin = (box_rect.x + CODE_PAD_X + num_w, box_rect.y + CODE_PAD_Y);
+                    let origin = text_origin;
                     let blink_rect = draw_edit_caret(
                         frame,
                         p,

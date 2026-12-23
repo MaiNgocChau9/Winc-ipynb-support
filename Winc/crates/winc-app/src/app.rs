@@ -1398,6 +1398,13 @@ impl App {
             self.advance_table_search();
             return;
         }
+        // 笔记本查找直接扫描单元格源码，不更新文本搜索结果。
+        if self.notebook_find_subject() {
+            if self.bars.find.open {
+                self.notebook_find_update();
+            }
+            return;
+        }
         // 焦点在预览上时查找预览的文字。
         let preview = searching && self.markdown_focused() && self.markdown_find_doc().is_some();
         let doc = if preview {

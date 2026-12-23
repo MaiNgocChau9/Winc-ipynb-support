@@ -74,6 +74,14 @@ impl App {
             status_height,
             self.left_end(),
         );
+        // 笔记本右侧有固定的竖向操作栏：查找条让开它，避免盖住操作栏按钮。
+        if self.notebook_find_subject() && self.layout.search.h > 0.0 {
+            let rail = crate::view::preview::notebook::RAIL_W;
+            let l = &mut self.layout;
+            let max_w = (l.editor.w - rail - 36.0).max(0.0);
+            l.search.w = l.search.w.min(max_w);
+            l.search.x = l.editor.right() - rail - 8.0 - l.search.w;
+        }
         // 缩略图的行高取整到物理像素，行与行之间不出现半个像素的接缝；至少两个物理像素，微缩
         // 字形才有笔画可见。
         self.layout.minimap_row_height = (MINIMAP_ROW * scale).floor().max(2.0) / scale;

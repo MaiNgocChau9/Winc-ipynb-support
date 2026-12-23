@@ -265,6 +265,7 @@ impl SettingsPage {
                         S::ColorDecorators,
                     ],
                 ),
+                group(t!("settings-group-notebook"), vec![S::NotebookFullWidth]),
                 group(
                     t!("settings-group-diagnostics"),
                     vec![S::InlineDiagnostics, S::HoverAbove, S::PreviewImagesOnHover],
@@ -700,7 +701,7 @@ impl Setting {
             S::LineNumbers | S::WordWrap | S::EditorRulers | S::WordSeparators => {
                 SettingsPage::Editor
             }
-            S::AlignColumns => SettingsPage::Editor,
+            S::AlignColumns | S::NotebookFullWidth => SettingsPage::Editor,
             S::Minimap
             | S::StickyScroll
             | S::RenderWhitespace

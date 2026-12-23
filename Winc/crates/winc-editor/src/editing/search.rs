@@ -85,6 +85,25 @@ impl TextSearch {
         });
         found
     }
+
+    /// 展开 `range`（字节范围）处一次匹配的替换文字：正则模式下处理分组引用与转义，
+    /// 纯文本按字面；换行符统一为 `\n`。匹配已不在该位置时返回 `None`。
+    pub fn replace_text(
+        &self,
+        text: &str,
+        range: (usize, usize),
+        replacement: &str,
+    ) -> Option<String> {
+        match self.0.template_regex() {
+            Some(regex) => {
+                let template = Replacement::new(replacement, "\n");
+                regex
+                    .expand_at(text, range, &template)
+                    .map(|text| text.replace("\r\n", "\n"))
+            }
+            None => Some(replacement.replace("\r\n", "\n")),
+        }
+    }
 }
 
 /// 一个文档上的查找状态，包括条件、匹配结果和替换串。

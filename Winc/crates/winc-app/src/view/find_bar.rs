@@ -65,6 +65,9 @@ fn match_count(app: &App) -> (String, Color) {
     if app.table_find_active() {
         return table_match_count(app);
     }
+    if app.notebook_find_active() {
+        return notebook_match_count(app);
+    }
     let p = &*app.palette;
     let search = &app.bars.search;
     let query = &search.query;
@@ -118,6 +121,31 @@ fn table_match_count(app: &App) -> (String, Color) {
         }
     };
     let failed = search.error().is_some() || (!query.is_empty() && matches == 0 && !searching);
+    (count, if failed { p.error } else { p.text_dim })
+}
+
+/// 笔记本查找的匹配计数：命中按单元格源码里的处数计，达到上限时带加号。
+fn notebook_match_count(app: &App) -> (String, Color) {
+    let p = &*app.palette;
+    let search = &app.preview.notebook.find;
+    let query = &app.bars.search.query;
+    let matches = search.total();
+    let total = if search.exceeds_limit() {
+        format!("{matches}+")
+    } else {
+        matches.to_string()
+    };
+    let count = match (matches, search.current_index()) {
+        (0, _) if query.is_empty() => String::new(),
+        _ if search.error().is_some() => t!("workspace-find-regex-invalid").to_owned(),
+        (0, _) => t!("workspace-find-no-results").to_owned(),
+        (_, Some(i)) => format!("{}/{total}", i + 1),
+        (_, None) => {
+            let more = if search.exceeds_limit() { "+" } else { "" };
+            t!("workspace-find-count", count = matches, more = more)
+        }
+    };
+    let failed = search.error().is_some() || (!query.is_empty() && matches == 0);
     (count, if failed { p.error } else { p.text_dim })
 }
 
@@ -263,7 +291,8 @@ fn draw_search_bar(
         && !app.combined_active()
         && !app.markdown_focused()
         && !app.markdown_live()
-        && !app.table_find_active();
+        && !app.table_find_active()
+        && !app.notebook_find_active();
     draw_toggle(
         frame,
         p,

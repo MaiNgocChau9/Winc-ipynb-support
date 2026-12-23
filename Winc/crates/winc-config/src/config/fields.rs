@@ -150,6 +150,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("ui", UI),
     ("tree", TREE),
     ("markdown", MARKDOWN),
+    ("notebook", NOTEBOOK),
     ("latex", LATEX),
     ("update", UPDATE),
     ("terminal", TERMINAL),
@@ -418,6 +419,9 @@ const MARKDOWN: &[Field] = &[
     },
     bool_field!("fitTablesToTextWidth", markdown_fit_tables),
 ];
+
+/// `notebook` 一节。
+const NOTEBOOK: &[Field] = &[bool_field!("fullWidth", notebook_full_width)];
 
 /// `latex` 一节。
 const LATEX: &[Field] = &[

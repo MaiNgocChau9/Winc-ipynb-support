@@ -1,36 +1,41 @@
    Compiling winc-app v0.0.0 (D:\Linux\WinC\Winc\crates\winc-app)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.34s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.08s
      Running unittests src\lib.rs (D:\Linux\WinC\target\debug\deps\winc_app-ce58a56e71ed6eff.exe)
 
-running 28 tests
-test app::preview::notebook::edit::tests::home_smart_and_doc_navigation ... ok
+running 33 tests
 test app::preview::notebook::edit::tests::copy_text_takes_line_or_selection ... ok
-test app::preview::notebook::edit::tests::indents_selected_lines ... ok
-test app::preview::notebook::edit::tests::double_and_triple_click_select ... ok
+test app::preview::notebook::edit::tests::home_smart_and_doc_navigation ... ok
+test app::preview::notebook::edit::tests::expand_and_shrink_selection ... ok
 test app::preview::notebook::edit::tests::auto_pairs ... ok
-test app::preview::notebook::edit::tests::backspace_typing_groups ... ok
-test app::preview::notebook::edit::tests::moves_by_line_and_column ... ok
 test app::preview::notebook::edit::tests::comments_toggle ... ok
-test app::preview::notebook::edit::tests::inserts_and_deletes ... ok
+test app::preview::notebook::edit::tests::backspace_typing_groups ... ok
 test app::preview::notebook::edit::tests::line_operations ... ok
+test app::preview::notebook::edit::tests::indents_selected_lines ... ok
+test app::preview::notebook::edit::tests::change_case_selection_caret_and_multi ... ok
+test app::preview::notebook::edit::tests::double_and_triple_click_select ... ok
+test app::preview::notebook::edit::tests::inserts_and_deletes ... ok
+test app::preview::notebook::edit::tests::multi_cursor_typing_undo_redo ... ok
+test app::preview::notebook::edit::tests::multi_cursor_lines_comment_and_indent ... ok
+test app::preview::notebook::edit::tests::moves_by_line_and_column ... ok
+test app::preview::notebook::edit::tests::multi_cursor_cap_and_cleanup ... ok
+test app::preview::notebook::edit::tests::multi_cursor_occurrences_and_line_ends ... ok
+test app::preview::notebook::edit::tests::multi_cursor_vertical_and_esc_collapse ... ok
 test app::preview::notebook::edit::tests::multi_cursor_backspace_delete_and_cursor_undo ... ok
 test app::preview::notebook::edit::tests::multibyte_is_safe ... ok
-test app::preview::notebook::edit::tests::newline_keeps_indent_and_opens_blocks ... ok
 test app::preview::notebook::edit::tests::old_undo_and_redo_still_work ... ok
-test app::preview::notebook::edit::tests::multi_cursor_vertical_and_esc_collapse ... ok
-test app::preview::notebook::edit::tests::multi_cursor_cap_and_cleanup ... ok
-test app::preview::notebook::edit::tests::multi_cursor_typing_undo_redo ... ok
-test app::preview::notebook::edit::tests::paste_smart_and_whole_line ... ok
 test app::preview::notebook::edit::tests::revision_tracks_text_changes_only ... ok
-test app::preview::notebook::edit::tests::multi_cursor_lines_comment_and_indent ... ok
-test app::preview::notebook::edit::tests::select_line_extends ... ok
-test app::preview::notebook::edit::tests::multi_cursor_occurrences_and_line_ends ... ok
-test app::preview::notebook::edit::tests::typing_is_grouped_into_one_undo ... ok
-test app::preview::notebook::edit::tests::undo_and_redo_inside_cell ... ok
-test app::preview::notebook::edit::tests::word_delete_left_and_right ... ok
+test app::preview::notebook::edit::tests::paste_smart_and_whole_line ... ok
 test app::preview::notebook::edit::tests::word_delete_merges_multibyte ... ok
+test app::preview::notebook::edit::tests::select_line_extends ... ok
+test app::preview::notebook::edit::tests::transpose_chars_positions_and_undo ... ok
+test app::preview::notebook::edit::tests::word_delete_left_and_right ... ok
+test app::preview::notebook::edit::tests::undo_and_redo_inside_cell ... ok
+test app::preview::notebook::edit::tests::typing_is_grouped_into_one_undo ... ok
 test app::preview::notebook::edit::tests::word_moves_stop_at_dots_and_name_parts ... ok
+test app::preview::notebook::edit::tests::newline_keeps_indent_and_opens_blocks ... ok
 test app::preview::notebook::edit::tests::words_and_selection ... ok
+test app::snapshot::notebook::notebook_find_regex_replacement_expands_groups ... ok
+test app::snapshot::notebook::notebook_find_searches_cells_and_replaces_in_one_undo ... ok
 
-test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 411 filtered out; finished in 0.00s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 411 filtered out; finished in 0.09s
 

@@ -686,8 +686,10 @@ impl App {
         // 表格中的查找不推进文本结果：此时不按文本搜索的完成状态要求下一帧。
         let table = self.table_find_subject()
             && (self.bars.find.open || self.preview.table_search.has_pending());
+        // 笔记本查找直接扫描源码，同样不看文本搜索的完成状态，也不需要额外帧。
+        let notebook = self.notebook_find_active();
         self.frame.dirty |= self.caches.highlight_pending
-            || (searching && !table && !self.bars.search.is_complete())
+            || (searching && !table && !notebook && !self.bars.search.is_complete())
             || self.table_find_scanning();
         // 终端查找同样按时间片进行：这一帧之后再找一个时间片，没找完就马上绘制下一帧。
         self.frame.dirty |= self.terminal_find_tick();

@@ -1,6 +1,6 @@
 # Plan — Notebook `.ipynb` editing parity (LIVE TRACKER)
 
-Cập nhật cuối: 2026-12-22 (sau phiên hoàn tất P0 — xem Progress log cuối).
+Cập nhật cuối: 2026-12-23 (sau phiên hoàn tất P1 — xem Progress log cuối).
 
 Tài liệu thiết kế chi tiết + đối chiếu VS Code/Zed:
 [docs/notebook-editing-plan.md](docs/notebook-editing-plan.md). Đọc tài liệu đó trước
@@ -64,7 +64,9 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 4. `plan.md` — file theo dõi này.
 
 ### Còn lại / lưu ý cho phiên sau
-- P0 coi như xong; bước tiếp theo là Phase 2 (P1: multi-cursor + find/replace) — xem checklist.
+- P0 + P1 (2.1–2.7) đã xong; bước tiếp theo là Phase 3 (P2: command mode + parity notebook, 3.1–3.7) — xem checklist.
+- P1 verified: 33/33 test notebook pass, build sạch, GUI multi-cursor/find-replace/undo/change case/expand-shrink/block comment Markdown; RAM ~55–59 MB.
+- `TransposeLetters` trong preset `vscode` chỉ bind trên macOS (`ctrl+t`), không bind trên Windows/Linux; đã test unit (kể cả line end/line start/multibyte/undo), GUI không có phím mặc định.
 - `Tab`/IDE: preset đang dùng trong config máy test là `vscode` (Ctrl+/ comment,
   Alt+↑/↓ move lines, Ctrl+L select line, Ctrl+Shift+K delete line, Ctrl+Y redo).
   Với preset `idea`: Ctrl+Shift+/ = comment, Ctrl+Y = delete line, Ctrl+D = copy line down,
@@ -198,16 +200,70 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
       gõ `Q` chèn đúng 2 vị trí; Ctrl+U bỏ con trỏ vừa thêm; Ctrl+A rồi Shift+Alt+I đặt con trỏ
       cuối mọi dòng, gõ `.` chèn cuối từng dòng, Ctrl+Z một bước khôi phục; Ctrl+Shift+L chọn
       đủ 8 "import". (SkipToNextOccurrence chỉ test unit do chord Ctrl+K Ctrl+D.)
-- [ ] 2.4 Tìm notebook `Ctrl+F` (source trước): tuỳ chọn case/word/regex, lịch sử, seed từ
+- [x] 2.4 Tìm notebook `Ctrl+F` (source trước): tuỳ chọn case/word/regex, lịch sử, seed từ
       vùng chọn/từ dưới con trỏ, tô sáng mọi match + match hiện tại, F3/Shift+F3/Enter/Shift+Enter,
       cuộn tới cell, mở sửa nếu match ở source. Dùng `TextSearch` (`winc-editor/src/editing/search.rs`),
       trạng thái mới trong `NotebookPreview` (không dùng `bars.search` bám Document),
       nối vào `open_find`/`FindBar` khi tab đang là notebook. Giới hạn 10k match, giải phóng khi đóng.
-- [ ] 2.5 Thay thế theo preset (`Ctrl+H`/`Ctrl+R`): thay một / tất cả qua nhiều cell, một bước undo
+      Đã làm: hoàn thiện `app/preview/notebook/find.rs` (file có sẵn nhưng chưa nối): `NotebookFind`
+      (`key {doc, revision, notebook Arc ptr, edit (cell, revision), query, case, word, regex}`,
+      `matches` tối đa `MAX_MATCHES`, `error`, `capped`, `current`, `matches_in_cell`, `next_from`,
+      `set_current`, `clear`); quét source các cell, dùng `edit.text` cho cell đang sửa; `TextSearch`
+      quét đồng bộ khi điều kiện đổi (không cần frame phụ). Nối `open_find`/`search_seed`/
+      `find_total_matches`/`search_changed`/`find_next`/`replace_current`/`replace_all`/`close_search`/
+      `toggle_line_filter`, `view/find_bar.rs` (`notebook_match_count`, filter nhãn), `app.rs::search_frame`,
+      `window.rs` dirty check. Điều hướng: `notebook_find_step(backwards, inclusive)` + `reveal_notebook_match`
+      (cuộn tới cell, mở `CellEdit` + `select_range`, `set_current` sau re-scan); `notebook_key` Esc khi
+      đang sửa và find mở → `close_search()`. Tô sáng: `draw_find_highlights` trong
+      `view/preview/notebook.rs` vẽ nền `p.search_match`/`p.search_current` dưới selection/chữ cho cell
+      code/raw và cell đang sửa; cell Markdown đang render chỉ tô khi vào sửa. Giới hạn 10k, đóng find
+      thì `find.clear()`.
+- [x] 2.5 Thay thế theo preset (`Ctrl+H`/`Ctrl+R`): thay một / tất cả qua nhiều cell, một bước undo
       (`rewrite_notebook` đúng một lần), flash số chỗ đã thay.
-- [ ] 2.6 Lệnh bổ sung: `delete_to_line_start/end` (engine đã có), toggle block comment,
+      Đã làm: `TextSearch::replace_text` (winc-editor) mở rộng regex group/escape (`${1}`/`\1`,
+      newline về `\n`); `notebook_replace_current` thay trong `CellEdit` khi selection trùng match
+      (không phải thì nhảy tới match kế), thay xong re-scan + nhảy match kế; `notebook_replace_all`
+      gộp `edit.text` chưa commit vào bản clone, thay mọi cell từ cuối về đầu bằng `find_all` +
+      `replace_text`, `rewrite_notebook` một lần (một bước Undo), bỏ editor khỏi trạng thái edit,
+      flash `editor-replaced`/`editor-replace-none`, clear + re-scan find. Test mới trong
+      `app/snapshot/notebook.rs`: `notebook_find_searches_cells_and_replaces_in_one_undo`,
+      `notebook_find_regex_replacement_expands_groups`. **30/30 test notebook pass**
+      (`cargo test --locked -p winc-app --lib notebook`), `cargo build --locked -p winc` sạch cảnh báo,
+      `cargo fmt --all`. GUI (preset `vscode`, `train_minimal.ipynb`, không lưu): `Ctrl+F` gõ `import`
+      → 1/12, Enter → 2/12 cuộn tới code cell + mở sửa, mọi "import" tô nền, match hiện tại đậm hơn;
+      `Ctrl+H` gõ `xyz`, Enter thay 1 chỗ → 2/11, `Ctrl+Alt+Enter` → flash "Replaced 11 occurrences"
+      (Markdown cập nhật lại), Esc đóng find rồi `Ctrl+Z` một bước khôi phục toàn bộ 12 "import" và
+      xoá `xyz`; RAM lúc test ~59.0 MB; đã tắt winc.exe, không lưu file mẫu.
+- [x] 2.6 Lệnh bổ sung: `delete_to_line_start/end` (engine đã có), toggle block comment,
       change case (`winc_core::transform::Case`), expand/shrink selection, transpose chars.
-- [ ] 2.7 Kiểm chứng P1: test, build, GUI (multi-cursor, find/replace, undo), RAM.
+      Đã làm: `edit.rs` thêm `word_span`, `change_case(Case)` (multi-aware qua `apply_sites`,
+      empty selection đổi từ tại caret giữ caret tương đối, selection giữ hướng, không đổi thì
+      không ghi undo); `expand_stack` + `expand_one`/`expand_selection`/`shrink_selection`
+      (candidate hẹp nhất rộng hơn: word → string → bracket trong/ngoài → line có/không thụt lề
+      → kèm newline → cả cell; multi-aware; shrink không có lịch sử thì collapse về `start`;
+      xoá `expand_stack` khi edit/undo/redo); `transpose_chars` (char-level, chỉ single empty
+      selection; giữa dòng đổi ký tự trước/sau caret, cuối dòng đổi 2 ký tự trước; `head==tail`
+      chỉ dời caret; undo được). `notebook_edit_action` map `TransformToUppercase/Lowercase/
+      Titlecase/ToggleCase`, `ExpandSelection`, `ShrinkSelection`, `TransposeLetters`;
+      `DeleteAllLeft/Right`, `ToggleBlockComment` Markdown (code no-op) đã map sẵn.
+      Test mới `change_case_selection_caret_and_multi`, `expand_and_shrink_selection`,
+      `transpose_chars_positions_and_undo`. **33/33 test notebook pass** (`cargo test --locked
+      -p winc-app --lib notebook`), `cargo build --locked -p winc` sạch cảnh báo, `cargo fmt --all`.
+      GUI (preset `vscode`, `train_minimal.ipynb`, không lưu): trong Markdown edit, Ctrl+Shift+U
+      đổi "loại" → "LOẠI", Ctrl+Z khôi phục; Shift+Alt+→ ×2 mở rộng vùng chọn, Shift+Alt+← ×2
+      thu lại đúng từ "loại"; Shift+Alt+A bọc `<!-- loại -->` (lần bấm nữa khi dòng chưa bắt đầu
+      bằng marker bọc thêm lớp ngoài — đúng hành vi toggle block theo dòng; toggle gỡ đã có
+      test engine `comments_toggle`). Ctrl+T không bind trên Windows ở preset `vscode` (chỉ macOS),
+      nên transpose kiểm bằng unit test. RAM lúc test ~55.1 MB; đã tắt winc.exe, không lưu file mẫu.
+- [x] 2.7 Kiểm chứng P1: test, build, GUI (multi-cursor, find/replace, undo), RAM.
+      `cargo test --locked -p winc-app --lib notebook` → **33 passed, 0 failed**;
+      `cargo build --locked -p winc` → `Finished dev profile`, không cảnh báo.
+      GUI (preset `vscode`, `train_minimal.ipynb`, không lưu) qua các phiên: multi-cursor
+      (Ctrl+D ×3 thay 3 chỗ, Ctrl+Z khôi phục cả 3, Ctrl+Alt+↓ chèn nhiều dòng, Alt+click,
+      Ctrl+U, Shift+Alt+I, Ctrl+Shift+L, Esc bỏ con trỏ phụ); find/replace (Ctrl+F `import`
+      1/12 → Enter cuộn + sửa cell, highlight mọi match, Ctrl+H thay 1, Ctrl+Alt+Enter thay 11,
+      Ctrl+Z một bước khôi phục); 2.6 (change case, expand/shrink, block comment Markdown);
+      RAM ~55.1–59.0 MB; đã tắt `winc.exe` sau mỗi lần test, không lưu file mẫu.
 
 ### Phase 3 — P2: command mode + parity notebook
 
@@ -229,9 +285,14 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 - [ ] 4.2 Snippets; live Markdown preview + confirm; outline; variable explorer; diff; run by line.
 - [ ] 4.3 Hồi quy toàn bộ + báo cáo RAM.
 
-## Hướng dẫn chi tiết cho agent tiếp theo (bắt đầu Phase 2 — P1)
+## Hướng dẫn chi tiết cho agent tiếp theo (bắt đầu Phase 3 — P2)
 
-P0 đã xong và đã nối vào `notebook_key`. Bắt đầu từ `edit.rs` rồi mới sang view/input.
+P0 + P1 đã xong (chi tiết ở checklist + Progress log). Bước tiếp theo: Phase 3 (P2 command mode
++ parity notebook, 3.1–3.7): mô hình chọn cell, phím command mode (J/K/↑/↓, Shift, Enter/Esc,
+A/B/dd/M/Y/L), Alt+↑/↓ di chuyển cell, copy/cut/paste cell, phím chạy, mở rộng find sang
+Markdown render/output, kéo thả + sort/trim/jump bracket/column select, rồi kiểm chứng P2.
+
+Ghi chú lịch sử P1 (đã hoàn tất, giữ để tham khảo):
 
 1. **2.1 Multi-range trong `CellEdit`** (`app/preview/notebook/edit.rs`):
    - Thêm danh sách vùng chọn phụ (`Vec<(usize, usize)>` hoặc struct `Range { anchor, caret }`)
@@ -268,6 +329,75 @@ P0 đã xong và đã nối vào `notebook_key`. Bắt đầu từ `edit.rs` r�
 Sau mỗi bước: `cargo test --locked -p winc-app --lib notebook`, build, test GUI; tick checklist
 và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
 
+## Ghi chú chống hồi quy — animation và cache notebook (đọc trước khi sửa `view/preview/notebook.rs`)
+
+### Triệu chứng người dùng gặp
+- Chỉ khi xem `.ipynb`, animation của Winc (rõ nhất là đóng/mở sidebar `Ctrl+B` hoặc
+  đóng/mở terminal panel bên phải) có cảm giác low FPS / khựng, dù văn bản thường mượt.
+- Thanh cuộn hay gõ trong notebook cũng có thể khựng nếu mỗi frame phải dựng lại toàn bộ cache.
+
+### Nguyên nhân gốc (đã gặp 2 lần)
+1. **Lần 1 — `content_left` nằm trong điều kiện invalidate cache.** Khi sidebar mở/đóng,
+   `content.w` đổi mỗi frame nên `content_left` đổi mỗi frame; cache bị coi là cũ, xoá
+   `cache` + `images`, rồi `build_cache` lại toàn bộ notebook ở mỗi frame của animation.
+   Đã sửa: bỏ `content_left` khỏi khóa cấu trúc, chỉ cập nhật `cache.content_left` tại chỗ;
+   thêm `previous: Option<NotebookCache>` để chỉ re-layout cell đang sửa / đang chạy khi
+   `edit_cell` hoặc `live_version` đổi. Đo release trên ASL_Model: `Ctrl+B` 24 lần trước
+   sửa p50 ~8.7ms, p95 ~17ms, ~10/131 slow frame; sau sửa p50 ~6.3ms, p95 ~11–13ms,
+   0–5/132–200 slow frame (plain text cùng test p50 ~6.6ms, p95 ~8.0ms, slow 0).
+2. **Lần 2 — tùy chọn `notebook.fullWidth` làm `card_width` phụ thuộc animation.** Khi bật
+   full-width, `card_width = available = content.w - 2*page_pad - gutter`. Mỗi frame của
+   animation (sidebar hoặc terminal panel đổi `content.w`) `card_width` đổi → điều kiện
+   `(cache.width - card_width).abs() > 0.01` đúng → `structural_stale = true` → xoá cache,
+   xoá/giải mã lại ảnh, `build_cache` lại **tất cả cell** ở từng frame → animation rớt frame.
+   Kể cả khi tắt full-width, cửa sổ hẹp (`available < MAX_WIDTH`) cũng bị cùng lỗi.
+   **Không được "sửa" bằng cách hoãn reflow đến hết animation:** đã thử và người dùng thấy
+   terminal bên phải đè lên nội dung notebook trong lúc animation, hết animation mới cập nhật.
+   Cách đúng: vẫn reflow **mỗi frame** theo chiều rộng hiện tại (nội dung không bị đè, không
+   nhảy sau animation), nhưng làm cho việc reflow đủ rẻ: cache kết quả `render_output` (HTML →
+   Markdown là phần đắt nhất: đo debug ~26ms/8 cell ASL_Model, reflow+draw 37.9ms → còn 18.0ms
+   khi bỏ render lại, tức chỉ thêm ~2ms debug so với draw cache) và cache `Arc<Picture>` đã
+   giải mã; giữ ảnh pixel cache khi chỉ đổi width/base/style.
+
+### Quy tắc bắt buộc để không tái phạm
+1. `NotebookCache` chỉ được rebuild toàn bộ khi **thật sự** đổi: `doc`, `Arc<Notebook>`,
+   `base` (font), `style`, `ui` (output collapse/expand), hoặc chiều rộng **sau khi animation
+   đã dừng**. Không đưa các giá trị đổi mỗi frame của animation vào khóa cache.
+2. Khi chỉ sửa/xoá/undo/redo hoặc kernel đẩy output (`edit_cell`/`live_version`/running cell),
+   truyền `previous = Some(cache)` và chỉ re-layout cell bị ảnh hưởng; giữ `images` và các
+   `LaidCell` không đổi. Không gọi `images.clear()` nếu không phải rebuild cấu trúc.
+3. Khi animation làm đổi bề rộng vùng hiển thị (sidebar, terminal panel), **phải reflow
+   ngay trong frame đó** theo `card_width` hiện tại để nội dung luôn khớp vùng hiển thị
+   (không có chuyện terminal đè lên card, không chờ hết animation). Muốn vậy mỗi frame phải
+   rẻ: `view/preview/notebook.rs` dùng lại `NotebookPreview.outputs` (mảng
+   `CachedOutput { output, rendered, picture }` theo từng cell) — so sánh `entry.output == *output`
+   để biết output không đổi thì clone `Rendered` đã có, không gọi `render_output` lại; ảnh thì
+   dùng lại `Arc<Picture>`. Khi sửa code phải giữ các cache này qua lần đổi width/base/style
+   (`build_cache` nhận `&mut output_cache` và không được xoá nó khi chỉ đổi width).
+4. Nếu thêm state mới ảnh hưởng layout (số dòng, font, padding, full-width, cỡ chữ ô, ...):
+   thêm vào khóa cache ở `view/preview/notebook.rs`. Thêm feature đổi width phải chạy lại test
+   animation bên dưới và kiểm tra chi phí reflow mỗi frame.
+5. Không decode lại ảnh / SVG / HTML output nặng mỗi frame. `app.preview.notebook.images`
+   giữ bitmap đã raster theo kích thước; chỉ clear khi đổi tài liệu/`Arc<Notebook>` hoặc
+   `live_version` (output thay đổi), **không** clear khi chỉ đổi width/font/style.
+6. Trong `draw_cache`, chiều rộng và vị trí vẽ lấy từ `cache.width`, `cache.gutter`,
+   `cache.content_left` của lần dựng mới (không giữ cache cũ qua animation).
+
+### Test canh gác
+- `notebook_full_width_reflows_live_during_width_animation` trong
+  `crates/winc-app/src/app/snapshot/notebook.rs`: bật `notebook.full_width = Some(true)`,
+  chạy animation ẩn sidebar với `Clock::stopped(...)` ở giữa thời gian, kiểm tra
+  `cache.width` **đổi ngay giữa animation** (không chờ hết), card vẫn căn giữa hai bên đều;
+  hết animation thì tới chiều rộng cuối; lặp chiều mở sidebar. Test fail nếu ai đó hoãn
+  reflow tới hết animation hoặc đưa `content_left` trở lại khóa cache.
+- `notebook_output_render_cache_reused_across_width_changes`: đổi width không làm mất
+  `outputs` đã render (HTML output vẫn còn cùng nội dung, không render lại).
+- Chạy: `cargo test --locked -p winc-app --lib notebook` (hiện **35/35 pass**).
+- Kiểm tra thủ công khi cần: build release, chạy `WINC_FRAME_LOG=1`, mở `ASL_Model.ipynb`
+  với `notebook.fullWidth = true`, bấm `Ctrl+B` ~24 lần và xem
+  `draw_p50_ms` / `draw_p95_ms` / `slow_frames` (xem Progress log cuối). Bản debug luôn
+  chậm hơn vì `winc-app` compile opt-level 0 — đừng kết luận từ debug.
+
 ## Progress log
 
 - 2026-12-22 ~04:45: Tạo `docs/notebook-editing-plan.md` + `plan.md`; chưa sửa code.
@@ -301,3 +431,73 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
   terminal OpenCode có thể che/nhận phím thay Winc — dùng `D:\Linux\WinC\focus.ps1` để đưa
   Winc lên trước trước mỗi lần gửi phím; `ui.ps1` có thêm action `altclick`.
   Bước tiếp: 2.4–2.5 find/replace notebook.
+- 2026-12-23 (P1 — 2.4 + 2.5): Hoàn thiện `app/preview/notebook/find.rs` có sẵn trong repo (trước
+  chưa khai báo module, chưa nối): `NotebookFind` + key theo doc revision/Arc ptr/edit revision;
+  quét source các cell bằng `TextSearch`, cap `MAX_MATCHES`; nối vào `open_find`/`FindBar`/
+  `search_changed`/`find_next`/`replace_*`/`close_search`/`search_frame`/`window.rs`; thêm
+  `CellEdit::select_range` và mở `selected_text`; thêm `TextSearch::replace_text` (regex group);
+  tô sáng mọi match + current trong `view/preview/notebook.rs`; Esc khi đang sửa đóng find trước.
+  Test app mới trong `app/snapshot/notebook.rs` (find/nav/options/replace one + replace all regex +
+  one-step undo). **30/30 test notebook pass**, build sạch, fmt. GUI test tay (preset vscode,
+  `train_minimal.ipynb`, không lưu): Ctrl+F `import` 1/12 → Enter 2/12 cuộn + sửa cell, highlight
+  đủ mọi chỗ; Ctrl+H `xyz` + Enter thay 1 (2/11), Ctrl+Alt+Enter thay 11 (flash "Replaced 11
+  occurrences"), Esc + Ctrl+Z một bước khôi phục toàn bộ; RAM ~59.0 MB; đã tắt winc.exe. Đã tick
+  2.4, 2.5. Bước tiếp: 2.6 (delete_to_line_start/end, toggle block comment, change case,
+  expand/shrink selection, transpose chars), rồi 2.7 kiểm chứng P1.
+- 2026-12-23 (P1 — 2.6 + 2.7, hoàn tất P1): `edit.rs` thêm `change_case`, `expand_selection`/
+  `shrink_selection` (candidate word/string/bracket/line/cell, stack để shrink), `transpose_chars`;
+  `notebook_edit_action` map TransformToUppercase/Lowercase/Titlecase/ToggleCase,
+  ExpandSelection, ShrinkSelection, TransposeLetters. 3 test mới; sửa 2 kỳ vọng test ban đầu
+  (shrink cần 4 lần để về "bar"; transpose multibyte dùng "aéb"). **33/33 test notebook pass**,
+  `cargo build --locked -p winc` sạch cảnh báo, `cargo fmt --all`. GUI test tay (preset vscode,
+  `train_minimal.ipynb`, không lưu): Ctrl+Shift+U "loại"→"LOẠI", Ctrl+Z khôi phục;
+  Shift+Alt+→ ×2 / ← ×2 mở rộng–thu đúng; Shift+Alt+A bọc `<!-- loại -->`; RAM ~55.1 MB;
+  đã tắt winc.exe. Đã tick 2.6, 2.7. Bước tiếp: Phase 3 (P2 command mode 3.1–3.7).
+- 2026-12-23 (rà soát UI + FPS sau P1): Chụp lại find/replace bar, highlight match, multi-cursor,
+  change case, expand/shrink, block comment Markdown trên `train_minimal.ipynb`. Sửa lỗi bố cục:
+  thanh tìm kiếm notebook đè lên thanh công cụ phải (nút Run All bị che, ló mũi tên `>`);
+  `view/preview.rs` mở `pub(crate) mod notebook`, `RAIL_W` thành `pub(crate)`, `relayout` lùi
+  `layout.search` sang trái `RAIL_W` khi `notebook_find_subject()` (chừa thêm 8px, thu width nếu hẹp).
+  UI còn lại không thấy lệch; nút lọc/dock vẫn hiện mờ như các preview khác.
+  Đo FPS bằng `WINC_FRAME_LOG=1` (1920x1042, 60Hz): bản debug `target/debug/winc.exe` khi cuộn +
+  mở find có `draw_p50` 13–25ms, nhiều `slow_frames` (có đợt 13/18 frame > 16.67ms) → khựng.
+  Đã build release (`cargo build --release --locked -p winc`, 10m16s, `target/release/winc.exe`
+  26.6 MB), đo lại: `draw_p50` 9.0–9.7ms, `draw_p95` 10.7–12.5ms, 1 slow frame/103 frame,
+  RAM ~49.7 MB. Nguyên nhân chậm là bản debug (crate winc-app opt-level 0); bản release đạt
+  trong ngân sách 16.67ms/frame. Test notebook 33/33 pass, build debug sạch cảnh báo, fmt.
+  Đã tắt winc.exe, không lưu file mẫu.
+- 2026-12-23 (FPS notebook + cache): sửa `content_left` khỏi khóa invalidate cache và cập nhật
+  tại chỗ; thêm `running_cell` + `previous: Option<NotebookCache>` để chỉ re-layout cell đang
+  sửa/đang chạy khi `edit_cell`/`live_version` đổi. Test notebook 33/33 pass; đo release
+  (`WINC_FRAME_LOG=1`, ASL_Model, 24× Ctrl+B): sidebar toggle p50 ~6.3–7.3ms, p95 ~11–13ms,
+  slow 0–5/132–200 (trước sửa p50 ~8.7ms, p95 ~17ms, ~10/131); plain text p50 ~6.6ms,
+  p95 ~8.0ms, slow 0. Ghi chi tiết + quy tắc chống hồi quy ở mục "Ghi chú chống hồi quy"
+  phía trên.
+- 2026-12-23 (tính năng Full-Width Notebook + gap đều): thêm cài đặt
+  `notebook.fullWidth` (Settings → Editor → Notebook, `Setting::NotebookFullWidth`, locale
+  en-US + zh-CN); bật thì `total = available`, tắt giữ `MAX_WIDTH = 940`. Sửa vị trí card để
+  căn giữa theo chính card, hai khoảng trống trái/phải bằng nhau (nút chạy vẫn nằm bên trái,
+  cửa sổ hẹp giữ tối thiểu chỗ cho nút). Test config/layout 67 pass, settings snapshot 70
+  pass, build debug pass; GUI xác nhận bật/tắt full-width hoạt động (đã trả config test về cũ).
+- 2026-12-23 (sửa animation notebook lần 2 — full-width): phát hiện khi bật full-width,
+  animation sidebar/terminal đổi `content.w` làm `card_width` đổi mỗi frame → `structural_stale`
+  mỗi frame → rebuild toàn bộ notebook + xoá ảnh → cảm giác low FPS. Thêm
+  `App::layout_width_animating()` (sidebar/terminal motion) và nhánh defer trong
+  `view/preview/notebook.rs`: trong animation giữ `cache.width`, `cache.gutter`,
+  `cache.content_left` cũ; hết animation mới reflow 1 lần. Mở `Clock::stopped` cho mọi nền
+  tảng khi `cfg(test)`. Thêm test
+  `notebook_full_width_defers_reflow_during_width_animation`; `cargo fmt --all`,
+  `cargo test --locked -p winc-app --lib notebook` → **34/34 pass**. Chưa build lại release
+  để đo FPS; chưa xem trực tiếp animation trên GUI phiên này.
+- 2026-12-23 (sửa tiếp animation notebook — live reflow, không hoãn): người dùng báo bản
+  hoãn reflow làm animation mượt nhưng ipynb chỉ cập nhật sau khi hết animation, terminal
+  bên phải đè lên thành phần ipynb. Đã bỏ `layout_width_animating`/nhánh defer; quay lại
+  reflow mỗi frame theo `content.w` hiện tại. Để reflow đủ nhanh, thêm cache
+  `NotebookPreview.outputs: Vec<Option<Vec<CachedOutput>>>` (output gốc +
+  `Rendered` + `Arc<Picture>`) để bỏ `render_output` (HTML→Markdown) và decode ảnh khi output
+  không đổi; giữ `images` khi chỉ đổi width/base/style (chỉ clear khi đổi doc/notebook/
+  `live_version`). Đo debug ASL_Model: rebuild+draw 37.9ms → 18.0ms (draw cache 15.8ms),
+  tức chi phí thêm ~2ms debug/frame. Test đổi thành
+  `notebook_full_width_reflows_live_during_width_animation` + thêm
+  `notebook_output_render_cache_reused_across_width_changes`; `cargo test --locked -p winc-app --lib notebook`
+  → **35/35 pass**; `cargo fmt --all`. Chưa build release/đo FPS GUI.

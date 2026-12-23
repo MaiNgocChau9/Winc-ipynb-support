@@ -34,9 +34,15 @@ impl App {
         let snapshot = self.diff_active() || self.combined_active();
         // 表格预览中查找单元格的文字；表格只读，不能替换。
         let table = self.table_find_subject();
+        // 笔记本预览中查找单元格源码；可以替换（写回笔记本）。
+        let notebook = self.notebook_find_subject();
         let replace = replace && self.can_replace();
         let preview = self.markdown_focused();
-        if !snapshot && !preview && !table && !self.editor.active().is_some_and(|d| d.edits_text())
+        if !snapshot
+            && !preview
+            && !table
+            && !notebook
+            && !self.editor.active().is_some_and(|d| d.edits_text())
         {
             return;
         }
@@ -91,6 +97,9 @@ impl App {
     pub(in crate::app) fn search_seed(&self) -> Option<String> {
         if self.table_find_subject() {
             return self.table_search_seed();
+        }
+        if self.notebook_find_subject() {
+            return self.notebook_search_seed();
         }
         if self.markdown_focused() {
             let text = self.markdown_selected_text()?;
@@ -157,10 +166,12 @@ impl App {
         true
     }
 
-    /// 当前查找的命中总数：表格预览中查找单元格，其余情况查找文本。
+    /// 当前查找的命中总数：表格预览中查找单元格，笔记本预览中查找单元格源码，其余情况查找文本。
     pub(crate) fn find_total_matches(&self) -> usize {
         if self.table_find_active() {
             self.preview.table_search.total()
+        } else if self.notebook_find_active() {
+            self.preview.notebook.find.total()
         } else {
             self.bars.search.total_matches()
         }
@@ -266,6 +277,7 @@ impl App {
         self.bars.search.set_include_empty_matches(!vim_highlights);
         self.bars.find.pending_jump = None;
         self.preview.table_search.clear();
+        self.preview.notebook.find.clear();
         self.ime.field_preedit.clear();
         self.set_focus(Focus::Editor);
         self.relayout();
@@ -285,6 +297,7 @@ impl App {
             || self.markdown_focused()
             || self.markdown_live()
             || self.table_find_active()
+            || self.notebook_find_active()
         {
             return;
         }
@@ -435,6 +448,11 @@ impl App {
         if self.table_find_active() {
             return;
         }
+        if self.notebook_find_active() {
+            self.remember_search();
+            self.notebook_replace_current();
+            return;
+        }
         // 只读的差异快照不能替换。可编辑的差异替换右侧的文件，之后的匹配仍在差异中选中。
         if self.diff_active() || self.combined_active() {
             if self.editable_diff_active() && self.in_diff_replace(App::replace_current).is_some() {
@@ -470,6 +488,11 @@ impl App {
     pub(in crate::app) fn replace_all(&mut self) {
         // 表格只读，不能替换。
         if self.table_find_active() {
+            return;
+        }
+        if self.notebook_find_active() {
+            self.remember_search();
+            self.notebook_replace_all();
             return;
         }
         if self.diff_active() || self.combined_active() {
@@ -513,6 +536,10 @@ impl App {
         }
         if self.table_find_subject() {
             self.table_find_step(false);
+            return;
+        }
+        if self.notebook_find_subject() {
+            self.notebook_find_step(false, true);
             return;
         }
         if self.markdown_focused() {
@@ -655,6 +682,10 @@ impl App {
         }
         if self.table_find_subject() {
             self.table_find_step(backwards);
+            return;
+        }
+        if self.notebook_find_subject() {
+            self.notebook_find_step(backwards, false);
             return;
         }
         if let Some((_, selection)) = self.update_diff_find() {

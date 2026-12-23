@@ -17,10 +17,11 @@ use cpui_render::Rect;
 use winit::event::MouseButton;
 use winit::keyboard::{Key, NamedKey};
 
+use winc_core::transform::Case;
 use winc_editor::{Command, DocumentId, PreviewKind};
 use winc_i18n::t;
 use winc_keymap::Lookup;
-use winc_notebook::{CellKind, Limits, Notebook, Output, StyledText};
+use winc_notebook::{CellKind, Limits, Notebook, Output, Rendered, StyledText};
 use winc_preview::image::{Picture, Pixels};
 use winc_syntax::Token;
 use winc_typeset::{LaidBlock, Memo};
@@ -30,9 +31,11 @@ use crate::app::terminal::python::found::{self, Places};
 use crate::app::workspace::picker::home_dir;
 use crate::app::{App, Focus, ScrollTarget, UserEvent};
 use edit::CellEdit;
+use find::NotebookFind;
 use kernel::{KernelClient, KernelEvent, Runtime};
 
 pub(crate) mod edit;
+pub(crate) mod find;
 pub(crate) mod kernel;
 
 /// 后台解析好的笔记本：文档、解析依据的文档版本号、解析结果。
@@ -262,6 +265,8 @@ pub(crate) struct NotebookPreview {
     pub(crate) images: HashMap<ImageKey, Arc<Pixels>>,
     /// 排版缓存，供 Markdown 单元格和输出里的 Markdown 排版复用。
     pub(crate) memo: Memo,
+    /// 每个单元格已渲染的输出（按原始输出判断是否还能复用）。
+    pub(crate) outputs: Vec<Option<Vec<CachedOutput>>>,
     /// 正在就地编辑的单元格；没有时为 `None`。
     pub(crate) edit: Option<CellEdit>,
     /// 键盘操作（运行、插入、删除）针对的单元格。
@@ -278,6 +283,8 @@ pub(crate) struct NotebookPreview {
     pub(crate) output_menu: Option<usize>,
     /// 点击后暂时不显示工具提示，直到鼠标再次移动。
     pub(crate) tip_hidden: bool,
+    /// 笔记本查找（`Ctrl+F`/`Ctrl+H`）的状态。
+    pub(crate) find: NotebookFind,
 }
 
 impl Default for NotebookPreview {
@@ -289,6 +296,7 @@ impl Default for NotebookPreview {
             cache: None,
             images: HashMap::new(),
             memo: Memo::default(),
+            outputs: Vec::new(),
             edit: None,
             focus: None,
             kernel: KernelSession::default(),
@@ -297,6 +305,7 @@ impl Default for NotebookPreview {
             outputs_expanded: std::collections::HashSet::new(),
             output_menu: None,
             tip_hidden: false,
+            find: NotebookFind::default(),
         }
     }
 }
@@ -376,6 +385,16 @@ impl Drop for KernelSession {
     }
 }
 
+/// 缓存的一条输出：原始输出、渲染结果和已解码的图片（若有）。
+///
+/// 宽度或排版变化重建缓存时，如果原始输出没变，就直接复用 [`Rendered`] 和图片，
+/// 不再重新解析 HTML、SVG 或位图。
+pub(crate) struct CachedOutput {
+    pub(crate) output: Output,
+    pub(crate) rendered: Rendered,
+    pub(crate) picture: Option<Arc<Picture>>,
+}
+
 /// 排好版的一整份笔记本。
 pub(crate) struct NotebookCache {
     /// 排版依据的文档。
@@ -391,6 +410,8 @@ pub(crate) struct NotebookCache {
     pub(crate) edit_cell: Option<usize>,
     /// 排版时内核输出变化的版本号；变化时重建。
     pub(crate) live_version: u64,
+    /// 排版时正在运行的单元格（其输出可能变化）。
+    pub(crate) running_cell: Option<usize>,
     /// 排版时界面状态（输出折叠/完整显示）的哈希。
     pub(crate) ui: u64,
     /// 各单元格，按笔记本顺序。
@@ -567,6 +588,28 @@ impl App {
                 let _ = proxy.send_event(UserEvent::ImageReady);
             }
         });
+    }
+
+    /// 等当前标签的笔记本解析好，按正常路径收下（测试用）。
+    #[cfg(test)]
+    pub(crate) fn wait_for_notebooks(&mut self) {
+        let wait = std::time::Duration::from_secs(10);
+        loop {
+            self.advance_notebooks();
+            if self.preview.notebooks.pending.is_empty() {
+                break;
+            }
+            let done = self
+                .preview
+                .notebooks
+                .receiver
+                .recv_timeout(wait)
+                .expect("笔记本一直没解析好");
+            // 放回通道，按正常路径收下。
+            let _ = self.preview.notebooks.sender.send(done);
+            self.poll_notebooks();
+        }
+        crate::app::snapshot::paint(self);
     }
 
     /// 接收后台解析好的笔记本，放入对应的文档；同时收取内核事件。
@@ -1733,7 +1776,21 @@ impl App {
                 ToggleComment if markdown => edit.toggle_block_comment("<!--", "-->"),
                 ToggleComment => edit.toggle_line_comment("#"),
                 ToggleBlockComment if markdown => edit.toggle_block_comment("<!--", "-->"),
+                // Python 等没有通用的块注释标记，保持原样（不修改文字）。
                 ToggleBlockComment => return true,
+                TransformToUppercase => edit.change_case(Case::Upper),
+                TransformToLowercase => edit.change_case(Case::Lower),
+                TransformToTitlecase => edit.change_case(Case::Title),
+                TransformToggleCase => edit.change_case(Case::Toggle),
+                ExpandSelection => {
+                    edit.expand_selection();
+                }
+                ShrinkSelection => {
+                    edit.shrink_selection();
+                }
+                TransposeLetters => {
+                    edit.transpose_chars();
+                }
                 DeleteLine => edit.delete_line(),
                 DeleteAllLeft => edit.delete_to_line_start(),
                 DeleteAllRight => edit.delete_to_line_end(),
@@ -1875,6 +1932,11 @@ impl App {
         // 正在编辑单元格：先处理单元格专用的按键，再按当前键位预设分派编辑命令，
         // 没有绑定的组合键走兜底，不让组合键落到下面的 JSON 文本上。
         if self.preview.notebook.edit.is_some() {
+            // 查找条开着时 `Esc` 先关闭查找条，之后才轮到收起选区、结束编辑。
+            if matches!(key, Key::Named(NamedKey::Escape)) && self.bars.find.open {
+                self.close_search();
+                return true;
+            }
             // 两步组合键：第二段是编辑命令时在单元格里执行并结束等待，其余交给快捷键层处理。
             if self.input.pending_chord.is_some() {
                 let second = self.pending_stroke().zip(stroke).map(|(first, second)| {

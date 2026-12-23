@@ -25,6 +25,7 @@ mod git_layout;
 mod input;
 #[cfg(unix)]
 mod lsp;
+mod notebook;
 mod preview;
 #[cfg(unix)]
 mod remote;

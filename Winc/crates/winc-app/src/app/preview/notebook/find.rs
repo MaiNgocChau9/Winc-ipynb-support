@@ -3,6 +3,8 @@
 //! 与文本查找共用查找条的查询、替换文字与选项（区分大小写、全字、正则）；命中按单元格
 //! 源码里的字节范围记录，上限为 [`winc_editor::MAX_MATCHES`]。关闭查找条时释放匹配列表。
 
+use std::sync::Arc;
+
 use winc_editor::{DocumentId, PreviewKind, TextSearch};
 use winc_i18n::t;
 use winc_notebook::Notebook;
@@ -11,29 +13,33 @@ use super::edit::CellEdit;
 use crate::app::App;
 
 /// 一处命中：单元格序号以及源码里的字节范围（左闭右开）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NotebookMatch {
     pub(crate) cell: usize,
     pub(crate) start: usize,
     pub(crate) end: usize,
 }
 
-/// 一次查找所依据的文档、版本与条件；变化时重新扫描。
+/// 一次查找所依据的文档、版本、正在编辑的格与条件；变化时重新扫描。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotebookFindKey {
     pub(crate) doc: DocumentId,
     pub(crate) revision: u64,
-    pub(crate) live_version: u64,
+    /// 解析好的笔记本 `Arc` 指针地址，区分同一版本的两份结果。
+    pub(crate) notebook: usize,
+    /// 正在编辑的单元格及其文字修订号（未写回文档的文字也要参与查找）。
+    pub(crate) edit: Option<(usize, u64)>,
     pub(crate) query: String,
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
     pub(crate) regex: bool,
 }
 
-/// 笔记本查找状态：匹配列表、当前命中与错误说明。
+/// 笔记本查找状态：匹配列表、当前命中、已编译的匹配器与错误说明。
 #[derive(Debug, Default)]
 pub(crate) struct NotebookFind {
     key: Option<NotebookFindKey>,
+    matcher: Option<TextSearch>,
     matches: Vec<NotebookMatch>,
     current: Option<usize>,
     error: Option<String>,
@@ -41,11 +47,6 @@ pub(crate) struct NotebookFind {
 }
 
 impl NotebookFind {
-    /// 全部命中。
-    pub(crate) fn matches(&self) -> &[NotebookMatch] {
-        &self.matches
-    }
-
     /// 第 `cell` 格里的命中切片（利用 `matches` 按 `cell` 升序排列）。
     pub(crate) fn matches_in_cell(&self, cell: usize) -> &[NotebookMatch] {
         let start = self.matches.partition_point(|m| m.cell < cell);
@@ -93,13 +94,16 @@ impl NotebookFind {
         if self.key.as_ref() == Some(&key) {
             return;
         }
+        let keep = self.current_match();
         self.matches.clear();
         self.current = None;
         self.error = None;
         self.capped = false;
+        self.matcher = None;
         if !key.query.is_empty() {
             match TextSearch::new(&key.query, key.case_sensitive, key.whole_word, key.regex) {
                 Ok(matcher) => {
+                    let mut matches = Vec::new();
                     'cells: for (cell_index, cell) in notebook.cells.iter().enumerate() {
                         let source = match editing {
                             Some((edit_cell, text)) if edit_cell == cell_index => text,
@@ -109,22 +113,48 @@ impl NotebookFind {
                             continue;
                         }
                         for (start, end) in matcher.find_all(source) {
-                            if self.matches.len() >= winc_editor::MAX_MATCHES {
+                            if matches.len() >= winc_editor::MAX_MATCHES {
                                 self.capped = true;
                                 break 'cells;
                             }
-                            self.matches.push(NotebookMatch {
+                            matches.push(NotebookMatch {
                                 cell: cell_index,
                                 start,
                                 end,
                             });
                         }
                     }
+                    self.matches = matches;
+                    self.matcher = Some(matcher);
                 }
                 Err(error) => self.error = Some(error),
             }
         }
+        if let Some(keep) = keep
+            && let Ok(index) = self.matches.binary_search(&keep)
+        {
+            self.current = Some(index);
+        }
         self.key = Some(key);
+    }
+
+    /// 把当前命中设为 `m`（重新扫描后恢复高亮）。
+    pub(crate) fn set_current(&mut self, m: NotebookMatch) {
+        if let Ok(index) = self.matches.binary_search(&m) {
+            self.current = Some(index);
+        }
+    }
+
+    /// 展开 `range`（字节范围）处匹配的替换文字。
+    fn replacement_text(
+        &self,
+        source: &str,
+        range: (usize, usize),
+        replacement: &str,
+    ) -> Option<String> {
+        self.matcher
+            .as_ref()
+            .and_then(|matcher| matcher.replace_text(source, range, replacement))
     }
 
     /// 从 `(cell, pos)` 起查找下一处命中（`backwards` 时为上一处），到两端后绕回。
@@ -183,7 +213,10 @@ impl App {
         self.editor.active().is_some_and(|doc| {
             doc.preview_kind() == Some(PreviewKind::Notebook)
                 && !doc.shows_text()
-                && doc.notebook.as_ref().is_some_and(|v| v.notebook().is_some())
+                && doc
+                    .notebook
+                    .as_ref()
+                    .is_some_and(|v| v.notebook().is_some())
         })
     }
 
@@ -209,33 +242,33 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
-        let Some(notebook) = doc
-            .notebook
-            .as_ref()
-            .and_then(|v| v.notebook())
-            .cloned()
-        else {
+        let Some(notebook) = doc.notebook.as_ref().and_then(|v| v.notebook()).cloned() else {
             return;
-        };
-        let key = NotebookFindKey {
-            doc: doc.id,
-            revision: doc.revision,
-            live_version: self.preview.notebook.live_version,
-            query: self.bars.search.query.clone(),
-            case_sensitive: self.bars.search.case_sensitive,
-            whole_word: self.bars.search.whole_word,
-            regex: self.bars.search.regex,
         };
         let editing = self
             .preview
             .notebook
             .edit
             .as_ref()
-            .map(|e| (e.cell, e.text.as_str()));
-        self.preview.notebook.find.update(key, &notebook, editing);
+            .map(|e| (e.cell, e.revision(), e.text.as_str()));
+        let key = NotebookFindKey {
+            doc: doc.id,
+            revision: doc.revision,
+            notebook: Arc::as_ptr(&notebook) as usize,
+            edit: editing.map(|(cell, revision, _)| (cell, revision)),
+            query: self.bars.search.query.clone(),
+            case_sensitive: self.bars.search.case_sensitive,
+            whole_word: self.bars.search.whole_word,
+            regex: self.bars.search.regex,
+        };
+        self.preview.notebook.find.update(
+            key,
+            &notebook,
+            editing.map(|(cell, _, text)| (cell, text)),
+        );
     }
 
-    /// 笔记本查找：从当前位置跳到上一处或下一处命中（`changed` 为真时包含光标所在处）。
+    /// 笔记本查找：从当前位置跳到上一处或下一处命中（`inclusive` 为真时包含光标所在处）。
     pub(crate) fn notebook_find_step(&mut self, backwards: bool, inclusive: bool) {
         self.notebook_find_update();
         let (cell, pos) = if let Some(edit) = self.preview.notebook.edit.as_ref() {
@@ -257,8 +290,11 @@ impl App {
                 m.end
             };
             (m.cell, pos)
+        } else if backwards {
+            // 没有选区和当前命中：反向从头绕回，取最后一处。
+            (usize::MAX, usize::MAX)
         } else {
-            (self.preview.notebook.focus.unwrap_or(0), 0)
+            (0, 0)
         };
         if let Some((_, m)) = self.preview.notebook.find.next_from(cell, pos, backwards) {
             self.reveal_notebook_match(m);
@@ -287,9 +323,11 @@ impl App {
             self.preview.notebook.edit = Some(CellEdit::new(m.cell, source, m.start));
         }
         if let Some(edit) = self.preview.notebook.edit.as_mut() {
-            edit.move_to(m.start, false);
-            edit.move_to(m.end, true);
+            edit.select_range(m.start, m.end);
         }
+        // 切换编辑格会写回旧格，重新扫描后用位置恢复当前命中。
+        self.notebook_find_update();
+        self.preview.notebook.find.set_current(m);
         self.reset_blink();
         self.request_redraw();
     }
@@ -302,50 +340,67 @@ impl App {
         let Some(laid) = cache.cells.get(cell) else {
             return;
         };
-        let view_h = self.preview.notebook.layout.content.h;
+        let view_h = if self.preview.notebook.layout.content.h > 0.0 {
+            self.preview.notebook.layout.content.h
+        } else {
+            self.preview.notebook.layout.area.h
+        };
         if view_h <= 0.0 {
             return;
         }
-        let max_scroll = self.preview.notebook.layout.max_scroll;
+        let max_scroll = self.preview.notebook.layout.max_scroll.max(0.0);
         let top = f64::from(laid.top);
         let bottom = f64::from(laid.top + laid.height);
         let scroll = self.preview.notebook.scroll;
-        if top < scroll || bottom > scroll + f64::from(view_h) {
-            let target = (top - f64::from(view_h) * 0.25).clamp(0.0, max_scroll);
-            self.preview.notebook.scroll = target;
+        if top < scroll {
+            self.preview.notebook.scroll = (top - 12.0).clamp(0.0, max_scroll);
+        } else if bottom > scroll + f64::from(view_h) {
+            let target = (bottom - f64::from(view_h) + 12.0).min(top);
+            self.preview.notebook.scroll = target.clamp(0.0, max_scroll);
         }
     }
 
     /// 替换当前选中的匹配；若当前选区不是匹配，则只跳到下一处。
     pub(crate) fn notebook_replace_current(&mut self) {
         self.notebook_find_update();
-        let current = self.preview.notebook.find.current_match();
-        let replacement = self.bars.search.replacement.clone();
-        let matches_sel = current.is_some_and(|m| {
-            self.preview.notebook.edit.as_ref().is_some_and(|e| {
-                e.cell == m.cell && e.selection().start == m.start && e.selection().end == m.end
-            })
-        });
-        if matches_sel && let Some(m) = current {
-            if let Some(edit) = self.preview.notebook.edit.as_mut() {
-                edit.replace(&replacement);
-            }
-            self.preview.notebook.live_version =
-                self.preview.notebook.live_version.wrapping_add(1);
-            let next_pos = m.start + replacement.len();
-            self.notebook_find_update();
-            if let Some((_, next)) = self
-                .preview
-                .notebook
-                .find
-                .next_from(m.cell, next_pos, false)
-            {
-                self.reveal_notebook_match(next);
-            }
-            self.request_redraw();
-        } else {
+        let Some(m) = self.preview.notebook.find.current_match() else {
             self.notebook_find_step(false, true);
+            return;
+        };
+        let matches_sel = self.preview.notebook.edit.as_ref().is_some_and(|e| {
+            e.cell == m.cell
+                && !e.has_multi()
+                && e.selection().start == m.start
+                && e.selection().end == m.end
+        });
+        if !matches_sel {
+            self.notebook_find_step(false, false);
+            return;
         }
+        let replacement = self.bars.search.replacement.clone();
+        let inserted = {
+            let Some(edit) = self.preview.notebook.edit.as_ref() else {
+                return;
+            };
+            let Some(text) = self.preview.notebook.find.replacement_text(
+                &edit.text,
+                (m.start, m.end),
+                &replacement,
+            ) else {
+                return;
+            };
+            text
+        };
+        if let Some(edit) = self.preview.notebook.edit.as_mut() {
+            edit.replace(&inserted);
+        }
+        self.notebook_after_edit(true);
+        self.notebook_find_update();
+        let pos = m.start + inserted.len();
+        if let Some((_, next)) = self.preview.notebook.find.next_from(m.cell, pos, false) {
+            self.reveal_notebook_match(next);
+        }
+        self.request_redraw();
     }
 
     /// 替换所有单元格里的全部匹配：克隆笔记本并只调用一次 `rewrite_notebook`，记作一步撤销。
@@ -360,38 +415,55 @@ impl App {
             self.bars.search.whole_word,
             self.bars.search.regex,
         ) {
-            Ok(m) => m,
-            Err(_) => return,
+            Ok(matcher) => matcher,
+            Err(reason) => {
+                self.flash(reason);
+                return;
+            }
         };
         let replacement = self.bars.search.replacement.clone();
-        self.notebook_commit_edit();
         let Some(notebook) = self.active_notebook() else {
             return;
         };
         let mut next = (*notebook).clone();
+        if let Some(edit) = self.preview.notebook.edit.as_ref() {
+            next.set_source(edit.cell, edit.text.clone());
+        }
         let mut total = 0usize;
         for cell in &mut next.cells {
             if cell.source.is_empty() {
                 continue;
             }
-            let ranges = matcher.find_all(&cell.source);
+            let source = cell.source.clone();
+            let ranges = matcher.find_all(&source);
             if ranges.is_empty() {
                 continue;
             }
-            total += ranges.len();
-            let mut text = cell.source.clone();
+            let mut text = source.clone();
             for (start, end) in ranges.into_iter().rev() {
-                text.replace_range(start..end, &replacement);
+                let Some(inserted) = matcher.replace_text(&source, (start, end), &replacement)
+                else {
+                    continue;
+                };
+                text.replace_range(start..end, &inserted);
+                total += 1;
             }
-            cell.source = text;
+            if text != cell.source {
+                cell.source = text;
+            }
         }
         if total == 0 {
             self.flash(t!("editor-replace-none"));
-        } else if self.rewrite_notebook(next) {
-            self.flash(t!("editor-replaced", count = total));
+            self.request_redraw();
+            return;
         }
-        self.preview.notebook.find.clear();
-        self.notebook_find_update();
+        if self.rewrite_notebook(next) {
+            // 正在编辑的格子的文字已并入替换结果，丢掉编辑器避免之后写回旧文字。
+            self.preview.notebook.edit = None;
+            self.flash(t!("editor-replaced", count = total));
+            self.preview.notebook.find.clear();
+            self.notebook_find_update();
+        }
         self.request_redraw();
     }
 }

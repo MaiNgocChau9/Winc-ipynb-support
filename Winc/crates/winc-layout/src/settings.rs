@@ -238,6 +238,8 @@ pub enum Setting {
     MarkdownFitTables,
     /// 分栏模式下预览所在的一侧。
     SplitPreviewPosition,
+    /// Notebook 预览占满编辑区宽度，不居中（`notebook.fullWidth`）。
+    NotebookFullWidth,
     /// Markdown 预览正文的字体（`markdown.font`）。
     MarkdownFont,
     /// Markdown 预览正文的字号（`markdown.size`）。

@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use winc_config::{AutoPair, AutoPairs};
+use winc_core::transform::Case;
 
 /// 一个选择区：锚点与光标（字节偏移）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,8 @@ pub(crate) struct CellEdit {
     extra: Vec<Selection>,
     /// 多光标操作之前的选区历史，供“撤销光标”使用。
     cursor_history: Vec<Vec<Selection>>,
+    /// 扩大选区前的状态栈，供“缩小选区”逐级退回。
+    expand_stack: Vec<Vec<Selection>>,
     /// 上下移动时想要的列（字符数）；左右移动和编辑后清空。
     pub(crate) goal: Option<usize>,
     /// 单元格内的撤销栈。
@@ -172,6 +175,7 @@ impl CellEdit {
             anchor: caret,
             extra: Vec::new(),
             cursor_history: Vec::new(),
+            expand_stack: Vec::new(),
             goal: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -483,10 +487,258 @@ impl CellEdit {
     }
 
     /// 选中的文字。
-    #[cfg(test)]
     pub(crate) fn selected_text(&self) -> &str {
         let range = self.selection();
         self.text.get(range).unwrap_or("")
+    }
+
+    /// 选中 `start..end`（字节偏移）并收起多余光标，用于查找跳转到命中处。
+    pub(crate) fn select_range(&mut self, start: usize, end: usize) {
+        self.ensure_single();
+        self.stop_merge();
+        let (start, end) = (boundary(&self.text, start), boundary(&self.text, end));
+        self.anchor = start;
+        self.caret = end.max(start);
+        self.goal = None;
+    }
+
+    /// `at` 处的词范围（字母、数字和下划线）；不在词内时为空范围。
+    fn word_span(&self, at: usize) -> (usize, usize) {
+        let at = boundary(&self.text, at);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut start = at;
+        for (i, c) in self.text[..at].char_indices().rev() {
+            if is_word(c) {
+                start = i;
+            } else {
+                break;
+            }
+        }
+        let mut end = at;
+        for (i, c) in self.text[at..].char_indices() {
+            if is_word(c) {
+                end = at + i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (start, end)
+    }
+
+    /// 转换选区（无选区时为光标处的词）的大小写；多光标逐个处理，可撤销。
+    pub(crate) fn change_case(&mut self, case: Case) {
+        let selections = self.selections();
+        let mut edits: Vec<SiteEdit> = Vec::with_capacity(selections.len());
+        let mut changed = false;
+        for (i, sel) in selections.iter().enumerate() {
+            let (from, to, empty) = if sel.is_empty() {
+                let (a, b) = self.word_span(sel.caret);
+                (a, b, true)
+            } else {
+                (sel.start(), sel.end(), false)
+            };
+            let old = &self.text[from..to];
+            let new = case.apply(old);
+            if new != old {
+                changed = true;
+            }
+            let (anchor, caret) = if empty {
+                let rel = sel.caret.saturating_sub(from).min(new.len());
+                (rel, rel)
+            } else if sel.anchor <= sel.caret {
+                (0, new.len())
+            } else {
+                (new.len(), 0)
+            };
+            edits.push(SiteEdit {
+                from,
+                to,
+                insert: new,
+                anchor,
+                caret,
+                primary: i == 0,
+            });
+        }
+        if changed {
+            self.apply_sites(OP_OTHER, edits);
+        }
+    }
+
+    /// 当前选区向外扩大一级：词 → 字符串 → 括号内/括号外 → 行 → 整格。
+    fn expand_one(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let len = self.text.len();
+        let (from, to) = (boundary(&self.text, from), boundary(&self.text, to));
+        let mut best: Option<(usize, usize)> = None;
+        let mut consider = |a: usize, b: usize| {
+            if a <= from && to <= b && (a, b) != (from, to) {
+                if best.is_none_or(|(x, y)| (b - a) < (y - x)) {
+                    best = Some((a, b));
+                }
+            }
+        };
+        if from == to {
+            let (ws, we) = self.word_span(from);
+            if ws < we {
+                consider(ws, we);
+            }
+        }
+        // 同一行内包住选区的引号字符串（不含引号、含引号两级）。
+        let first_line = self.line_col(from).0;
+        let last_line = self.line_col(to).0;
+        if first_line == last_line {
+            let line_start = self.offset(first_line, 0);
+            let line_end = self.line_end(first_line);
+            let line = &self.text[line_start..line_end];
+            let mut open: Option<(usize, char)> = None;
+            let mut escaped = false;
+            for (i, c) in line.char_indices() {
+                let pos = line_start + i;
+                match open {
+                    Some(_) if escaped => escaped = false,
+                    Some(_) if c == '\\' => escaped = true,
+                    Some((start, q)) if c == q => {
+                        let (a, b) = (line_start + start, pos + 1);
+                        if a <= from && to <= b {
+                            consider(a + 1, b - 1);
+                            consider(a, b);
+                        }
+                        open = None;
+                    }
+                    Some(_) => {}
+                    None if c == '\''
+                        && i > 0
+                        && line[..i]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_alphanumeric) => {}
+                    None if matches!(c, '"' | '\'' | '`') => open = Some((i, c)),
+                    None => {}
+                }
+            }
+        }
+        // 包住选区的括号对。
+        let mut stack: Vec<(usize, char)> = Vec::new();
+        for (i, c) in self.text.char_indices() {
+            match c {
+                '(' | '[' | '{' => stack.push((i, c)),
+                ')' | ']' | '}' => {
+                    let want = match c {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if let Some(&(open, mark)) = stack.last()
+                        && mark == want
+                    {
+                        stack.pop();
+                        if open <= from && to <= i {
+                            consider(open + 1, i);
+                            consider(open, i + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 所在行：去缩进、整行、含换行符；最后是整个单元格。
+        let line_start = self.offset(first_line, 0);
+        let line_end = self.line_end(last_line);
+        let indent = self.text[line_start..line_end]
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(line_end, |(i, _)| line_start + i);
+        consider(indent, line_end);
+        consider(line_start, line_end);
+        consider(
+            line_start,
+            if line_end < len {
+                line_end + 1
+            } else {
+                line_end
+            },
+        );
+        consider(0, len);
+        best
+    }
+
+    /// 扩大选区（`Shift+Alt+→` / `Ctrl+W`）；多光标逐个扩大。
+    pub(crate) fn expand_selection(&mut self) -> bool {
+        let before = self.selections();
+        let mut changed = false;
+        let mut expanded: Vec<Selection> = Vec::with_capacity(before.len());
+        for sel in &before {
+            match self.expand_one(sel.start(), sel.end()) {
+                Some((a, b)) => {
+                    changed = true;
+                    expanded.push(Selection::new(a, b));
+                }
+                None => expanded.push(*sel),
+            }
+        }
+        if !changed {
+            return false;
+        }
+        if self.expand_stack.len() >= MAX_UNDO {
+            self.expand_stack.remove(0);
+        }
+        self.expand_stack.push(before);
+        let primary = expanded[0];
+        self.install_selections(primary, expanded[1..].to_vec());
+        self.stop_merge();
+        true
+    }
+
+    /// 缩小选区（`Shift+Alt+←` / `Ctrl+Shift+W`）：退回上一次扩大的范围；没有记录时收起选区。
+    pub(crate) fn shrink_selection(&mut self) -> bool {
+        if let Some(prev) = self.expand_stack.pop() {
+            let Some(&primary) = prev.first() else {
+                return false;
+            };
+            self.install_selections(primary, prev[1..].to_vec());
+            self.stop_merge();
+            return true;
+        }
+        if !self.selections().iter().any(|s| !s.is_empty()) {
+            return false;
+        }
+        let caret = self.selection().start;
+        self.ensure_single();
+        self.anchor = caret;
+        self.caret = caret;
+        self.goal = None;
+        self.stop_merge();
+        true
+    }
+
+    /// 交换光标两侧的两个字符（`TransposeLetters`）；光标在行尾时交换它前面的两个字符。
+    pub(crate) fn transpose_chars(&mut self) -> bool {
+        if self.has_selection() || self.has_multi() {
+            return false;
+        }
+        let pos = boundary(&self.text, self.caret);
+        let (line, _) = self.line_col(pos);
+        let end = if pos == self.line_end(line) {
+            pos
+        } else {
+            self.step_right(pos)
+        };
+        if end == 0 {
+            return false;
+        }
+        let middle = self.step_left(end);
+        let start = self.step_left(middle);
+        if start == middle {
+            return false;
+        }
+        let head = self.text[start..middle].to_owned();
+        let tail = self.text[middle..end].to_owned();
+        if head == tail {
+            self.move_to(end, false);
+            return false;
+        }
+        let inserted = format!("{tail}{head}");
+        self.edit_range(start, end, &inserted, OP_OTHER, Some((end, end)));
+        true
     }
 
     /// 光标所在的行和列（从 0 起，列按字符计）。
@@ -668,6 +920,7 @@ impl CellEdit {
         self.anchor = after_anchor;
         self.caret = after_caret;
         self.extra.clear();
+        self.expand_stack.clear();
         self.goal = None;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -831,6 +1084,7 @@ impl CellEdit {
             trim_stack(&mut self.undo);
         }
         self.install_selections(primary, after[1..].to_vec());
+        self.expand_stack.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -909,6 +1163,7 @@ impl CellEdit {
         let primary = op.before[0];
         let extra = op.before[1..].to_vec();
         self.install_selections(primary, extra);
+        self.expand_stack.clear();
         self.revision = self.revision.wrapping_add(1);
         self.redo.push(op);
         trim_stack(&mut self.redo);
@@ -930,6 +1185,7 @@ impl CellEdit {
         let primary = op.after[0];
         let extra = op.after[1..].to_vec();
         self.install_selections(primary, extra);
+        self.expand_stack.clear();
         self.revision = self.revision.wrapping_add(1);
         self.undo.push(op);
         trim_stack(&mut self.undo);
@@ -2960,5 +3216,155 @@ mod tests {
         assert!(!e.add_cursor(1, 1));
         assert!(e.add_cursor(3, 5));
         assert!(!e.add_cursor(4, 4));
+    }
+
+    #[test]
+    fn change_case_selection_caret_and_multi() {
+        let mut e = edit("hello world");
+        e.select_range(6, 11);
+        e.change_case(Case::Upper);
+        assert_eq!(e.text, "hello WORLD");
+        assert_eq!(e.selection(), 6..11);
+        assert!(e.undo());
+        assert_eq!(e.text, "hello world");
+        // 反方向选区转换后保持方向。
+        e.move_to(0, false);
+        e.anchor = 5;
+        e.caret = 0;
+        e.change_case(Case::Lower);
+        assert_eq!(e.text, "hello world");
+        e.anchor = 5;
+        e.caret = 0;
+        e.text = "HELLO world".to_owned();
+        e.change_case(Case::Lower);
+        assert_eq!(e.text, "hello world");
+        assert_eq!((e.anchor, e.caret), (5, 0));
+        // 无选区时转换光标处的词，光标保持相对位置。
+        let mut e = edit("hello world");
+        e.move_to(7, false);
+        e.change_case(Case::Title);
+        assert_eq!(e.text, "hello World");
+        assert_eq!(e.caret, 7);
+        assert!(!e.has_selection());
+        e.move_to(0, false);
+        e.change_case(Case::Toggle);
+        assert_eq!(e.text, "HELLO World");
+        e.move_to(0, false);
+        e.change_case(Case::Toggle);
+        assert_eq!(e.text, "hello World");
+        // 多光标。
+        let mut e = edit("foo bar foo");
+        e.select_range(0, 3);
+        assert!(e.select_all_occurrences());
+        e.change_case(Case::Upper);
+        assert_eq!(e.text, "FOO bar FOO");
+        assert_eq!(e.selections().len(), 2);
+        assert!(e.undo());
+        assert_eq!(e.text, "foo bar foo");
+        assert_eq!(e.selections().len(), 2);
+        // 没有改动时不产生撤销记录。
+        let mut e = edit("abc");
+        e.select_range(0, 3);
+        e.change_case(Case::Upper);
+        e.change_case(Case::Upper);
+        assert!(e.undo());
+        assert_eq!(e.text, "abc");
+        assert!(!e.undo());
+    }
+
+    #[test]
+    fn expand_and_shrink_selection() {
+        let mut e = edit("a = foo(bar, baz)\nnext");
+        let bar = e.text.find("bar").unwrap();
+        e.move_to(bar + 1, false);
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "bar");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "bar, baz");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "(bar, baz)");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "a = foo(bar, baz)");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "a = foo(bar, baz)\n");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), e.text);
+        assert!(!e.expand_selection());
+        assert!(e.shrink_selection());
+        assert_eq!(e.selected_text(), "a = foo(bar, baz)\n");
+        for _ in 0..4 {
+            assert!(e.shrink_selection());
+        }
+        assert_eq!(e.selected_text(), "bar");
+        assert!(e.shrink_selection());
+        assert!(!e.has_selection());
+        assert!(!e.shrink_selection());
+        // 没有扩大记录时，缩小会收起选区。
+        let mut e = edit("abcdef");
+        e.select_range(1, 4);
+        assert!(e.shrink_selection());
+        assert!(!e.has_selection());
+        assert_eq!(e.caret, 1);
+        assert!(!e.shrink_selection());
+        // 字符串。
+        let mut e = edit("x = \"hello world\"");
+        e.move_to(7, false);
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "hello");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "hello world");
+        assert!(e.expand_selection());
+        assert_eq!(e.selected_text(), "\"hello world\"");
+        // 多光标各自扩大/缩小。
+        let mut e = edit("foo(bar) baz(qux)");
+        e.move_to(5, false);
+        let qux = e.text.find("qux").unwrap();
+        assert!(e.add_cursor(qux, qux));
+        assert!(e.expand_selection());
+        assert_eq!(e.selections().len(), 2);
+        assert_eq!(e.selected_text(), "bar");
+        assert!(e.shrink_selection());
+        assert_eq!(e.selections().len(), 2);
+        assert!(!e.has_selection());
+    }
+
+    #[test]
+    fn transpose_chars_positions_and_undo() {
+        let mut e = edit("ab");
+        e.move_to(1, false);
+        assert!(e.transpose_chars());
+        assert_eq!(e.text, "ba");
+        assert_eq!(e.caret, 2);
+        assert!(e.undo());
+        assert_eq!(e.text, "ab");
+        assert_eq!(e.caret, 1);
+        // 行尾交换前两个字符。
+        let mut e = edit("abc\ndef");
+        e.move_to(3, false);
+        assert!(e.transpose_chars());
+        assert_eq!(e.text, "acb\ndef");
+        assert_eq!(e.caret, 3);
+        // 行首无法交换。
+        let mut e = edit("ab");
+        e.move_to(0, false);
+        assert!(!e.transpose_chars());
+        assert_eq!(e.text, "ab");
+        // 多字节字符。
+        let mut e = edit("aéb");
+        e.move_to(3, false);
+        assert!(e.transpose_chars());
+        assert_eq!(e.text, "abé");
+        assert_eq!(e.caret, 4);
+        // 两个相同字符只移动光标。
+        let mut e = edit("aa");
+        e.move_to(1, false);
+        assert!(!e.transpose_chars());
+        assert_eq!(e.text, "aa");
+        assert_eq!(e.caret, 2);
+        // 有选区时不处理。
+        let mut e = edit("abc");
+        e.select_range(0, 2);
+        assert!(!e.transpose_chars());
+        assert_eq!(e.text, "abc");
     }
 }
