@@ -247,6 +247,575 @@ fn notebook_full_width_reflows_live_during_width_animation() {
     assert_eq!(geometry(&app), open);
 }
 
+/// 模拟在命令模式下按下一个字符键。
+fn command_char(app: &mut App, text: &str, cmd: bool) -> bool {
+    let key = winit::keyboard::Key::Character(text.into());
+    let event = crate::app::input::keyboard::EditorKey {
+        key: &key,
+        text: None,
+        repeat: false,
+    };
+    app.notebook_key(&event, None, cmd)
+}
+
+/// 模拟在命令模式下按下一个命名键。
+fn command_named(app: &mut App, key: winit::keyboard::NamedKey, cmd: bool) -> bool {
+    let key = winit::keyboard::Key::Named(key);
+    let event = crate::app::input::keyboard::EditorKey {
+        key: &key,
+        text: None,
+        repeat: false,
+    };
+    app.notebook_key(&event, None, cmd)
+}
+
+#[test]
+fn notebook_command_mode_selects_adds_deletes_and_moves_cells() {
+    use winit::keyboard::{ModifiersState, NamedKey};
+
+    let dir = search_folder("notebook-command-mode");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+    let original = sources(&app);
+
+    // 先退出可能存在的初始焦点，j 从无焦点开始选第一格，再按一次选第二格。
+    assert!(command_named(&mut app, NamedKey::Escape, false));
+    assert_eq!(app.preview.notebook.focus, None);
+    assert!(command_char(&mut app, "j", false));
+    assert_eq!(app.preview.notebook.focus, Some(0));
+    assert_eq!(app.preview.notebook.selected, vec![0]);
+    assert!(command_char(&mut app, "j", false));
+    assert_eq!(app.preview.notebook.focus, Some(1));
+    assert_eq!(app.preview.notebook.selected, vec![1]);
+
+    // Shift+↓ 扩展选区到第三格；M/Y 改两格类型。
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    assert!(command_named(&mut app, NamedKey::ArrowDown, false));
+    assert_eq!(app.preview.notebook.selected, vec![1, 2]);
+    assert_eq!(app.preview.notebook.focus, Some(2));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert!(command_char(&mut app, "m", false));
+    {
+        let notebook = app
+            .editor
+            .active()
+            .unwrap()
+            .notebook
+            .as_ref()
+            .unwrap()
+            .notebook()
+            .unwrap();
+        assert!(matches!(
+            notebook.cells[1].kind,
+            winc_notebook::CellKind::Markdown
+        ));
+        assert!(matches!(
+            notebook.cells[2].kind,
+            winc_notebook::CellKind::Markdown
+        ));
+    }
+    assert!(command_char(&mut app, "y", false));
+    {
+        let notebook = app
+            .editor
+            .active()
+            .unwrap()
+            .notebook
+            .as_ref()
+            .unwrap()
+            .notebook()
+            .unwrap();
+        assert!(matches!(
+            notebook.cells[1].kind,
+            winc_notebook::CellKind::Code
+        ));
+        assert!(matches!(
+            notebook.cells[2].kind,
+            winc_notebook::CellKind::Code
+        ));
+    }
+
+    // Alt+↑ 把选中的第 2、3 格整体上移一格。
+    app.pointer.modifiers = ModifiersState::ALT;
+    assert!(command_named(&mut app, NamedKey::ArrowUp, false));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(
+        sources(&app),
+        vec![
+            original[1].clone(),
+            original[2].clone(),
+            original[0].clone()
+        ]
+    );
+    assert_eq!(app.preview.notebook.selected, vec![0, 1]);
+
+    // B 在选区下方插入代码格并进入编辑；A 在上方插入。
+    assert!(command_char(&mut app, "b", false));
+    assert_eq!(sources(&app).len(), 4);
+    assert_eq!(
+        app.preview.notebook.edit.as_ref().map(|edit| edit.cell),
+        Some(2)
+    );
+    app.notebook_commit_edit();
+    assert!(command_char(&mut app, "a", false));
+    assert_eq!(sources(&app).len(), 5);
+    assert_eq!(
+        app.preview.notebook.edit.as_ref().map(|edit| edit.cell),
+        Some(2)
+    );
+    app.notebook_commit_edit();
+
+    // dd 删除当前选中的格子。
+    assert!(command_char(&mut app, "d", false));
+    assert!(app.preview.notebook.pending_cell_key.is_some());
+    assert!(command_char(&mut app, "d", false));
+    assert_eq!(sources(&app).len(), 4);
+    assert_eq!(app.preview.notebook.focus, Some(2));
+
+    // 移到第一格，c 复制、v 粘贴到下方；x 剪切后再 Ctrl+Z 一步恢复。
+    assert!(command_char(&mut app, "k", false));
+    assert!(command_char(&mut app, "k", false));
+    assert_eq!(app.preview.notebook.focus, Some(0));
+    let first_source = sources(&app)[0].clone();
+    assert!(command_char(&mut app, "c", false));
+    assert!(command_char(&mut app, "v", false));
+    assert_eq!(sources(&app).len(), 5);
+    assert_eq!(sources(&app)[1], first_source);
+    assert_eq!(app.preview.notebook.selected, vec![1]);
+    assert!(command_char(&mut app, "x", false));
+    assert_eq!(sources(&app).len(), 4);
+    assert!(command_char(&mut app, "z", true));
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 5);
+
+    // L/ l 切换行号并让排版缓存重建。
+    paint(&mut app);
+    let ui_before = app.preview.notebook.cache.as_ref().unwrap().ui;
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    assert!(command_char(&mut app, "L", false));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(app.preview.notebook.hidden_line_numbers.len(), 5);
+    paint(&mut app);
+    assert_ne!(app.preview.notebook.cache.as_ref().unwrap().ui, ui_before);
+    assert!(command_char(&mut app, "l", false));
+    let focus = app.preview.notebook.focus.unwrap();
+    assert!(!app.preview.notebook.hidden_line_numbers.contains(&focus));
+    assert_eq!(app.preview.notebook.hidden_line_numbers.len(), 4);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_command_mode_run_keys_on_markdown() {
+    use winit::keyboard::{ModifiersState, NamedKey};
+
+    let dir = search_folder("notebook-command-run");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    // 选中第一格（Markdown）：Ctrl+Enter 不启动内核。
+    assert!(command_named(&mut app, NamedKey::Escape, false));
+    assert!(command_char(&mut app, "j", false));
+    assert_eq!(app.preview.notebook.focus, Some(0));
+    assert!(command_named(&mut app, NamedKey::Enter, true));
+    assert!(app.preview.notebook.kernel.client.is_none());
+    assert_eq!(app.preview.notebook.focus, Some(0));
+
+    // Shift+Enter 运行并前进到下一格。
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    assert!(command_named(&mut app, NamedKey::Enter, false));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(app.preview.notebook.focus, Some(1));
+    assert_eq!(app.preview.notebook.selected, vec![1]);
+
+    // 回到第一格，Alt+Enter 在下方插入新代码格并进入编辑。
+    assert!(command_char(&mut app, "k", false));
+    assert_eq!(app.preview.notebook.focus, Some(0));
+    app.pointer.modifiers = ModifiersState::ALT;
+    assert!(command_named(&mut app, NamedKey::Enter, false));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(sources(&app).len(), 4);
+    assert_eq!(
+        app.preview.notebook.edit.as_ref().map(|edit| edit.cell),
+        Some(1)
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_drag_moves_cell_to_drop_target() {
+    use winit::event::MouseButton;
+
+    let dir = search_folder("notebook-drag-drop");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+    let original = sources(&app);
+    assert_eq!(original.len(), 3);
+
+    let slots: Vec<(usize, (f32, f32), (f32, f32), f32)> = app
+        .preview
+        .notebook
+        .layout
+        .cells
+        .iter()
+        .map(|slot| {
+            (
+                slot.cell,
+                (
+                    slot.grip.x + slot.grip.w / 2.0,
+                    slot.grip.y + slot.grip.h / 2.0,
+                ),
+                (
+                    slot.card.x + slot.card.w / 2.0,
+                    slot.card.y + slot.card.h / 2.0,
+                ),
+                slot.card.y,
+            )
+        })
+        .collect();
+    assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+    // 抓住第 0 格把手，拖到第 2 格上半部：插入到第 2 格之前。
+    let grip = slots[0].1;
+    app.on_mouse_move(grip.0, grip.1);
+    app.on_mouse_down(MouseButton::Left);
+    assert!(matches!(
+        app.pointer.drag,
+        crate::app::Drag::NotebookMove { cell: 0, target: 0 }
+    ));
+    let target_y = slots[2].3 + 2.0;
+    app.on_mouse_move(slots[2].2.0, target_y);
+    assert_eq!(app.notebook_drag_target(), Some(2));
+    app.on_mouse_up(MouseButton::Left);
+    app.wait_for_notebooks();
+    assert_eq!(
+        sources(&app),
+        vec![
+            original[1].clone(),
+            original[0].clone(),
+            original[2].clone()
+        ]
+    );
+    assert_eq!(app.preview.notebook.focus, Some(1));
+    assert_eq!(app.preview.notebook.selected, vec![1]);
+    assert!(app.notebook_drag_target().is_none());
+
+    // 命令模式选中前两格，整体拖到最后一格下方：选区移动到末尾。
+    paint(&mut app);
+    assert!(command_char(&mut app, "k", false));
+    app.pointer.modifiers = winit::keyboard::ModifiersState::SHIFT;
+    assert!(command_named(
+        &mut app,
+        winit::keyboard::NamedKey::ArrowDown,
+        false
+    ));
+    app.pointer.modifiers = winit::keyboard::ModifiersState::empty();
+    assert_eq!(app.preview.notebook.selected, vec![0, 1]);
+    let slots: Vec<(usize, (f32, f32), f32)> = app
+        .preview
+        .notebook
+        .layout
+        .cells
+        .iter()
+        .map(|slot| {
+            (
+                slot.cell,
+                (
+                    slot.grip.x + slot.grip.w / 2.0,
+                    slot.grip.y + slot.grip.h / 2.0,
+                ),
+                slot.card.y + slot.card.h,
+            )
+        })
+        .collect();
+    let grip = slots[0].1;
+    app.on_mouse_move(grip.0, grip.1);
+    app.on_mouse_down(MouseButton::Left);
+    let bottom = slots.iter().map(|s| s.2).fold(0.0_f32, f32::max) + 30.0;
+    app.on_mouse_move(grip.0, bottom);
+    assert_eq!(app.notebook_drag_target(), Some(3));
+    app.on_mouse_up(MouseButton::Left);
+    app.wait_for_notebooks();
+    assert_eq!(
+        sources(&app),
+        vec![
+            original[2].clone(),
+            original[1].clone(),
+            original[0].clone()
+        ]
+    );
+    assert_eq!(app.preview.notebook.focus, Some(1));
+    assert_eq!(app.preview.notebook.selected, vec![1, 2]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_edit_actions_transform_cell_and_commit_in_one_undo() {
+    use crate::app::preview::notebook::edit::CellEdit;
+    use winc_keymap::Action;
+
+    let dir = search_folder("notebook-edit-actions");
+    let path = dir.join("demo.ipynb");
+    let json = r##"{
+ "cells": [
+  {"cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["x = 1"]},
+  {"cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["b = 2  \n", "a = 1\t\n", "b = 2  \n", "\n", "c = 3"]}
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}"##;
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    let original = sources(&app);
+
+    // 行整理命令走 App 的编辑动作分发，改的是正在编辑的单元格。
+    let source = original[1].clone();
+    app.preview.notebook.edit = Some(CellEdit::new(1, source, 0));
+    let text = |app: &App| app.preview.notebook.edit.as_ref().unwrap().text.clone();
+
+    assert!(app.notebook_edit_action(Action::TrimTrailingWhitespace));
+    assert_eq!(text(&app), "b = 2\na = 1\nb = 2\n\nc = 3");
+    assert!(app.notebook_edit_action(Action::RemoveDuplicateLines));
+    assert_eq!(text(&app), "b = 2\na = 1\n\nc = 3");
+    assert!(app.notebook_edit_action(Action::RemoveBlankLines));
+    assert_eq!(text(&app), "b = 2\na = 1\nc = 3");
+    assert!(app.notebook_edit_action(Action::SortLinesDescending));
+    assert_eq!(text(&app), "c = 3\nb = 2\na = 1");
+    assert!(app.notebook_edit_action(Action::SortLinesAscending));
+    assert_eq!(text(&app), "a = 1\nb = 2\nc = 3");
+
+    // 单元格内的撤销/重做保留每一步整理命令。
+    assert!(app.notebook_edit_action(Action::Undo));
+    assert_eq!(text(&app), "c = 3\nb = 2\na = 1");
+    assert!(app.notebook_edit_action(Action::Redo));
+    assert_eq!(text(&app), "a = 1\nb = 2\nc = 3");
+
+    // 提交后写回这一格；文档撤销一步回到原始源码。
+    app.notebook_commit_edit();
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app)[1], "a = 1\nb = 2\nc = 3");
+    let page = app.page_lines();
+    let tab = app.editor.active_tab_width();
+    let pairs = app.config.auto_pairs;
+    app.editor
+        .active_mut()
+        .unwrap()
+        .execute_with_auto_pairs(Command::Undo, page, tab, pairs);
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app), original);
+
+    // 跳到配对括号：光标紧邻左括号时跳到右括号之前。
+    app.preview.notebook.edit = Some(CellEdit::new(1, "f(a[b + 1], c)".to_owned(), 2));
+    assert!(app.notebook_edit_action(Action::JumpToBracket));
+    assert_eq!(app.preview.notebook.edit.as_ref().unwrap().caret, 13);
+
+    // 列选择：向下、向右扩出跨两行的矩形选区，短行跳过规则由编辑引擎测试覆盖。
+    app.preview.notebook.edit = Some(CellEdit::new(1, "alpha\nbeta\ngamma\ndelta".to_owned(), 1));
+    assert!(app.notebook_edit_action(Action::ColumnSelectDown));
+    assert!(app.notebook_edit_action(Action::ColumnSelectRight));
+    let edit = app.preview.notebook.edit.as_ref().unwrap();
+    assert!(edit.has_multi());
+    let selections = edit.selections();
+    assert_eq!(selections.len(), 2);
+    assert_eq!((selections[0].start(), selections[0].end()), (7, 8));
+    assert_eq!((selections[1].start(), selections[1].end()), (1, 2));
+    assert_eq!(edit.text, "alpha\nbeta\ngamma\ndelta");
+
+    // 退出编辑不写回未改动的文字。
+    app.preview.notebook.edit = None;
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app), original);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_find_scans_rendered_markdown_and_outputs_with_filter() {
+    use crate::app::preview::notebook::find::{FindPartFilter, MatchPart};
+    use winc_layout::SearchButton;
+
+    let dir = search_folder("notebook-find-parts");
+    let path = dir.join("demo.ipynb");
+    let json = r##"{
+ "cells": [
+  {"cell_type": "markdown", "metadata": {}, "source": ["# Title\n", "\n", "plain needle here and **bo**ld\n", "\n", "another needle"]},
+  {"cell_type": "code", "execution_count": 1, "metadata": {}, "outputs": [
+   {"output_type": "stream", "name": "stdout", "text": ["stream \u001b[31mneedle\u001b[0m red\n"]},
+   {"output_type": "stream", "name": "stderr", "text": ["err needle\n"]},
+   {"output_type": "display_data", "data": {"text/html": "<div><b>html needle</b></div>"}, "metadata": {}},
+   {"output_type": "execute_result", "execution_count": 1, "data": {"text/plain": "plain needle"}, "metadata": {}},
+   {"output_type": "error", "ename": "ValueError", "evalue": "bad needle", "traceback": ["Traceback (most recent call last):\n", "\u001b[31mValueError\u001b[0m: bad needle"]}
+  ], "source": ["run()"]}
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}"##;
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.open_search(false);
+    set_query(&mut app, "needle");
+
+    // 全部：Markdown 源码 2 处（渲染后的相同范围已去重），输出 5 处。
+    assert_eq!(app.preview.notebook.find.total(), 7);
+    assert_eq!(app.preview.notebook.find.part_filter(), FindPartFilter::All);
+    {
+        let find = &app.preview.notebook.find;
+        let cell0 = find.matches_in_cell(0);
+        assert_eq!(cell0.len(), 2);
+        assert!(
+            cell0
+                .iter()
+                .all(|m| m.part == MatchPart::Source && m.output.is_none())
+        );
+        let cell1 = find.matches_in_cell(1);
+        assert_eq!(cell1.len(), 5);
+        assert!(cell1.iter().all(|m| m.part == MatchPart::Output));
+        assert_eq!(
+            cell1.iter().map(|m| m.output).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2), Some(3), Some(4)]
+        );
+        // 流输出去掉 ANSI 序列后再匹配。
+        assert_eq!((cell1[0].start, cell1[0].end), (7, 13));
+        assert_eq!((cell1[1].start, cell1[1].end), (4, 10));
+    }
+
+    // 查找条的筛选按钮按「全部 → 源码 → 渲染后的 Markdown → 输出」切换。
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(
+        app.preview.notebook.find.part_filter(),
+        FindPartFilter::Source
+    );
+    assert_eq!(app.preview.notebook.find.total(), 2);
+
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(
+        app.preview.notebook.find.part_filter(),
+        FindPartFilter::RenderedMarkdown
+    );
+    assert_eq!(app.preview.notebook.find.total(), 2);
+    {
+        let find = &app.preview.notebook.find;
+        let source = &sources(&app)[0];
+        let first = find.current_match().unwrap();
+        assert_eq!(
+            (first.cell, first.part, first.output),
+            (0, MatchPart::RenderedMarkdown, None)
+        );
+        for m in find.matches_in_cell(0) {
+            assert_eq!(m.part, MatchPart::RenderedMarkdown);
+            assert_eq!(&source[m.start..m.end], "needle");
+        }
+    }
+
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(
+        app.preview.notebook.find.part_filter(),
+        FindPartFilter::Output
+    );
+    assert_eq!(app.preview.notebook.find.total(), 5);
+    assert!(
+        app.preview
+            .notebook
+            .find
+            .matches_in_cell(1)
+            .iter()
+            .all(|m| m.part == MatchPart::Output)
+    );
+
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(app.preview.notebook.find.part_filter(), FindPartFilter::All);
+    assert!(app.preview.notebook.find.part_filter().is_all());
+    assert_eq!(app.preview.notebook.find.total(), 7);
+
+    // 重新从文档开头搜索（筛选切换会保留仍然存在的当前命中）。
+    app.close_search();
+    app.open_search(false);
+    set_query(&mut app, "needle");
+    let first = app.preview.notebook.find.current_match().unwrap();
+    assert_eq!((first.cell, first.part), (0, MatchPart::Source));
+
+    // 从第一处源码继续下一处，再到下一格：进入输出命中，选中所属单元格并结束单元格编辑。
+    app.find_next(false);
+    let second = app.preview.notebook.find.current_match().unwrap();
+    assert_eq!((second.cell, second.part), (0, MatchPart::Source));
+    app.find_next(false);
+    let first_output = app.preview.notebook.find.current_match().unwrap();
+    assert_eq!(
+        (first_output.cell, first_output.part, first_output.output),
+        (1, MatchPart::Output, Some(0))
+    );
+    assert!(app.preview.notebook.edit.is_none());
+    assert_eq!(app.preview.notebook.focus, Some(1));
+    assert_eq!(app.preview.notebook.selected, vec![1]);
+
+    // 输出命中只读：替换操作不修改源码，只跳到下一处输出。
+    let before = sources(&app);
+    app.bars.find.replace_input.set_text("CHANGED");
+    app.bars.search.replacement = "CHANGED".to_owned();
+    app.replace_current();
+    assert_eq!(sources(&app), before);
+    let next_output = app.preview.notebook.find.current_match().unwrap();
+    assert_eq!(
+        (next_output.cell, next_output.part, next_output.output),
+        (1, MatchPart::Output, Some(1))
+    );
+    assert!(app.preview.notebook.edit.is_none());
+    for expected in [2usize, 3, 4] {
+        app.find_next(false);
+        let m = app.preview.notebook.find.current_match().unwrap();
+        assert_eq!(
+            (m.cell, m.part, m.output),
+            (1, MatchPart::Output, Some(expected))
+        );
+        assert!(app.preview.notebook.edit.is_none());
+        assert_eq!(app.preview.notebook.focus, Some(1));
+    }
+
+    // 渲染后的 Markdown 命中：进入编辑并选中映射回的源码范围；替换同样不改源码。
+    set_query(&mut app, "bold");
+    assert_eq!(app.preview.notebook.find.total(), 1);
+    let rendered = app.preview.notebook.find.current_match().unwrap();
+    assert_eq!(
+        (rendered.cell, rendered.part, rendered.output),
+        (0, MatchPart::RenderedMarkdown, None)
+    );
+    assert_eq!(
+        edit_selection(&app),
+        Some((0, rendered.start, rendered.end))
+    );
+    {
+        let source = &sources(&app)[0];
+        assert_eq!(&source[rendered.start..rendered.end], "bo**ld");
+    }
+    let before = sources(&app);
+    app.bars.find.replace_input.set_text("strong");
+    app.bars.search.replacement = "strong".to_owned();
+    app.replace_current();
+    assert_eq!(sources(&app), before);
+    assert_eq!(
+        edit_selection(&app),
+        Some((0, rendered.start, rendered.end))
+    );
+    assert_eq!(app.preview.notebook.find.total(), 1);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn notebook_output_render_cache_reused_across_width_changes() {
     let dir = search_folder("notebook-output-cache");

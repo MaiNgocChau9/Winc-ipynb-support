@@ -389,6 +389,15 @@ fn ui_state_hash(app: &App) -> u64 {
     expanded.sort_unstable();
     collapsed.hash(&mut h);
     expanded.hash(&mut h);
+    let mut hidden: Vec<usize> = app
+        .preview
+        .notebook
+        .hidden_line_numbers
+        .iter()
+        .copied()
+        .collect();
+    hidden.sort_unstable();
+    hidden.hash(&mut h);
     h.finish()
 }
 
@@ -1268,6 +1277,10 @@ fn draw_find_highlights(
         source[start..end].chars().count()
     };
     for m in matches {
+        // 输出命中的范围在输出文本里，不能按源码坐标画；由单元格底色标出。
+        if m.part == crate::app::preview::notebook::find::MatchPart::Output {
+            continue;
+        }
         let color = if current == Some(*m) {
             current_color
         } else {
@@ -1578,6 +1591,8 @@ fn draw_cache(
     let running = app.preview.notebook.kernel.running.as_ref().map(|r| r.cell);
     let queued = app.preview.notebook.kernel.queue.clone();
     let focused = app.preview.notebook.focus;
+    let selected_cells = app.preview.notebook.selected.clone();
+    let hidden_numbers = app.preview.notebook.hidden_line_numbers.clone();
     let line_h = code_line_h(base);
     let cell_w = frame.metrics(Font::mono(code_size(base))).cell.max(1.0);
     let selection_color = if app.editor_focused() {
@@ -1606,7 +1621,11 @@ fn draw_cache(
         };
         let (text_x, text_y) = match &cell.content {
             CellContent::Code { lines, .. } => {
-                let num_w = digits(lines.len().max(1)) as f32 * cell_w + 12.0;
+                let num_w = if hidden_numbers.contains(&ci) {
+                    0.0
+                } else {
+                    digits(lines.len().max(1)) as f32 * cell_w + 12.0
+                };
                 (
                     card_x + CARD_MARGIN + CODE_PAD_X + num_w,
                     y + CARD_MARGIN + CODE_PAD_Y,
@@ -1628,6 +1647,7 @@ fn draw_cache(
                 text: (text_x, text_y),
                 lines,
                 editable: !cell.collapsed,
+                grip: Rect::new(card_x + 2.0, y + 2.0, 12.0, 8.0),
             });
     }
     if cache.cells.is_empty() {
@@ -1656,15 +1676,73 @@ fn draw_cache(
         }
         let card = Rect::new(card_x, y, card_w, cell.height);
         let active = focused == Some(ci) || editing.as_ref().is_some_and(|e| e.cell == ci);
+        let selected = selected_cells.contains(&ci);
         // 卡片：圆角、浅底色；选中或正在编辑时描强调色的边。
         frame.rect_clipped(card, CARD_RADIUS, card_bg, area);
-        let border_color = if active { p.accent } else { p.border };
+        if selected && !active {
+            frame.surface_clipped(card, CARD_RADIUS, p.selection.alpha(0.35), area);
+        }
+        // 渲染后的 Markdown 或输出里有命中时给整格铺一层查找底色，当前（非源码）命中更深。
+        let cell_matches = app.preview.notebook.find.matches_in_cell(ci);
+        if cell_matches
+            .iter()
+            .any(|m| m.part != crate::app::preview::notebook::find::MatchPart::Source)
+        {
+            let current_extra = app.preview.notebook.find.current_match().is_some_and(|m| {
+                m.cell == ci
+                    && m.part != crate::app::preview::notebook::find::MatchPart::Source
+                    && cell_matches.contains(&m)
+            });
+            frame.surface_clipped(
+                card,
+                CARD_RADIUS,
+                if current_extra {
+                    p.search_current
+                } else {
+                    p.search_match
+                },
+                area,
+            );
+        }
+        let border_color = if active || selected {
+            p.accent
+        } else {
+            p.border
+        };
         frame.stroke(
             &rounded_frame(card, CARD_RADIUS),
-            if active { 1.6 } else { 1.0 },
+            if active {
+                1.6
+            } else if selected {
+                1.3
+            } else {
+                1.0
+            },
             border_color,
             area,
         );
+        // 拖动排序把手：卡片左上角的六个小点。
+        let grip = Rect::new(card_x + 2.0, y + 2.0, 12.0, 8.0);
+        let grip_color = if cursor && grip.contains(mx, my) {
+            p.text_muted
+        } else {
+            p.text_dim
+        };
+        for row in 0..2 {
+            for col in 0..3 {
+                frame.rect_clipped(
+                    Rect::new(
+                        grip.x + 2.0 + col as f32 * 4.0,
+                        grip.y + 1.0 + row as f32 * 4.0,
+                        2.0,
+                        2.0,
+                    ),
+                    1.0,
+                    grip_color,
+                    area,
+                );
+            }
+        }
         let inner_left = card_x + CARD_PAD;
         let inner_w = (card_w - CARD_PAD * 2.0).max(1.0);
         // 内容裁剪到卡片内侧，圆角外的内容不画出来。
@@ -1925,7 +2003,12 @@ fn draw_cache(
                 let text_w = (box_rect.w - CODE_PAD_X * 2.0).max(1.0);
                 let lines_clip =
                     Rect::new(text_left, text_top, text_w, lines_h).intersect(card_clip);
-                let num_w = digits(lines.len().max(1)) as f32 * cell_w + 12.0;
+                let show_numbers = !hidden_numbers.contains(&ci);
+                let num_w = if show_numbers {
+                    digits(lines.len().max(1)) as f32 * cell_w + 12.0
+                } else {
+                    0.0
+                };
                 let text_origin = (text_left + num_w, text_top);
                 let find_source = editing
                     .as_ref()
@@ -1959,7 +2042,15 @@ fn draw_cache(
                     );
                 }
                 draw_code_lines(
-                    frame, p, lines, text_left, text_top, text_w, base, lines_clip,
+                    frame,
+                    p,
+                    lines,
+                    text_left,
+                    text_top,
+                    text_w,
+                    base,
+                    lines_clip,
+                    show_numbers,
                 );
                 // 输出区：贴在代码下方，用 1px 横线隔开。
                 let has_outputs = *outputs_hidden || !outputs.is_empty();
@@ -2127,6 +2218,21 @@ fn draw_cache(
             app.note_blink_rect(blink_rect);
         }
     }
+    // 拖动排序时的插入指示线：画在目标位置相邻两格之间。
+    if let Some(target) = app.notebook_drag_target() {
+        let line_y = if let Some(cell) = cache.cells.get(target) {
+            Some(area.y + cell.top - scroll - CELL_GAP / 2.0)
+        } else {
+            cache
+                .cells
+                .last()
+                .map(|cell| area.y + cell.top + cell.height - scroll + CELL_GAP / 2.0)
+        };
+        if let Some(line_y) = line_y {
+            let line = Rect::new(card_x, line_y.round() - 1.5, card_w, 3.0);
+            frame.rect_clipped(line, 1.5, p.accent, area);
+        }
+    }
     // 右侧的细滚动条：内容高于一屏时显示滑块。
     if cache.height > area.h {
         let track = Rect::new(
@@ -2166,6 +2272,7 @@ fn draw_code_lines(
     text_w: f32,
     base: f32,
     clip: Rect,
+    show_numbers: bool,
 ) {
     if lines.is_empty() || clip.h <= 0.0 || clip.w <= 0.0 {
         return;
@@ -2181,7 +2288,11 @@ fn draw_code_lines(
     }
     let digits = lines.len().to_string().len();
     let cw = m.cell.max(1.0);
-    let num_w = digits as f32 * cw + 12.0;
+    let num_w = if show_numbers {
+        digits as f32 * cw + 12.0
+    } else {
+        0.0
+    };
     let code_x = text_left + num_w;
     if code_x >= lines_clip.right() {
         return;
@@ -2196,16 +2307,18 @@ fn draw_code_lines(
             continue;
         }
         let baseline = line_top + (line_h - (m.ascent + m.descent)) / 2.0 + m.ascent;
-        let number = format!("{:>digits$}", i + 1);
-        // 行号右对齐到行号栏的右边缘。
-        let nw = frame.measure(font, &number);
-        frame.text(
-            font,
-            (text_left + digits as f32 * cw - nw, baseline),
-            &number,
-            p.text_dim,
-            lines_clip,
-        );
+        if show_numbers {
+            let number = format!("{:>digits$}", i + 1);
+            // 行号右对齐到行号栏的右边缘。
+            let nw = frame.measure(font, &number);
+            frame.text(
+                font,
+                (text_left + digits as f32 * cw - nw, baseline),
+                &number,
+                p.text_dim,
+                lines_clip,
+            );
+        }
         draw_tokens(frame, p, line, font, code_x, baseline, lines_clip);
     }
 }

@@ -638,6 +638,7 @@ impl App {
             Drag::ImageResize => self.drag_image_resize(x),
             Drag::TableCells => self.drag_table(x, y),
             Drag::NotebookCell { .. } => self.notebook_drag_select(x, y),
+            Drag::NotebookMove { .. } => self.notebook_drag_move(y),
             Drag::Field => {
                 if let Some(field) = self.focused_field() {
                     let pos = field.view.position_at_point(x, y);

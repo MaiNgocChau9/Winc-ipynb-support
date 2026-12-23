@@ -1,6 +1,6 @@
 # Plan — Notebook `.ipynb` editing parity (LIVE TRACKER)
 
-Cập nhật cuối: 2026-12-23 (sau phiên hoàn tất P1 — xem Progress log cuối).
+Cập nhật cuối: 2026-12-23 (sau phiên hoàn tất P1 + P2/Phase 3 — xem Progress log cuối).
 
 Tài liệu thiết kế chi tiết + đối chiếu VS Code/Zed:
 [docs/notebook-editing-plan.md](docs/notebook-editing-plan.md). Đọc tài liệu đó trước
@@ -64,7 +64,7 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 4. `plan.md` — file theo dõi này.
 
 ### Còn lại / lưu ý cho phiên sau
-- P0 + P1 (2.1–2.7) đã xong; bước tiếp theo là Phase 3 (P2: command mode + parity notebook, 3.1–3.7) — xem checklist.
+- P0 + P1 (2.1–2.7) + P2 (3.1–3.7) đã xong và tick; bước tiếp theo (tuỳ chọn) là Phase 4 (P3: completion/hover/format/diagnostics, snippets, live Markdown preview, outline, variable explorer, diff, run by line) — xem checklist.
 - P1 verified: 33/33 test notebook pass, build sạch, GUI multi-cursor/find-replace/undo/change case/expand-shrink/block comment Markdown; RAM ~55–59 MB.
 - `TransposeLetters` trong preset `vscode` chỉ bind trên macOS (`ctrl+t`), không bind trên Windows/Linux; đã test unit (kể cả line end/line start/multibyte/undo), GUI không có phím mặc định.
 - `Tab`/IDE: preset đang dùng trong config máy test là `vscode` (Ctrl+/ comment,
@@ -267,17 +267,17 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 
 ### Phase 3 — P2: command mode + parity notebook
 
-- [ ] 3.1 Mô hình chọn cell: `selected: Vec<usize>` + anchor; viền cell/vùng chọn.
-- [ ] 3.2 Phím command mode: J/K hoặc ↑/↓ chọn cell, Shift+↑/↓ chọn nhiều, Enter sửa, Esc về
+- [x] 3.1 Mô hình chọn cell: `selected: Vec<usize>` + anchor; viền cell/vùng chọn.
+- [x] 3.2 Phím command mode: J/K hoặc ↑/↓ chọn cell, Shift+↑/↓ chọn nhiều, Enter sửa, Esc về
       command, A/B thêm cell, dd xoá (chờ phím như `PendingChord`), M/Y đổi loại,
       L / Shift+L bật tắt số dòng (nhớ đưa cờ vào khóa cache).
-- [ ] 3.3 `Alt+↑/↓` di chuyển cell; copy/cut/paste cell (clipboard nội bộ lưu kind/source/metadata).
-- [ ] 3.4 Phím chạy: Ctrl+Enter chạy, Shift+Enter (quyết định UI), Alt+Enter chạy + chèn cell dưới
+- [x] 3.3 `Alt+↑/↓` di chuyển cell; copy/cut/paste cell (clipboard nội bộ lưu kind/source/metadata).
+- [x] 3.4 Phím chạy: Ctrl+Enter chạy, Shift+Enter (quyết định UI), Alt+Enter chạy + chèn cell dưới
       giữ focus, phím Run All, restart/interrupt.
-- [ ] 3.5 Mở rộng find sang Markdown đã render + output text, bộ lọc phần như VS Code.
-- [ ] 3.6 Kéo thả di chuyển cell; sort/remove duplicate lines; trim trailing whitespace;
+- [x] 3.5 Mở rộng find sang Markdown đã render + output text, bộ lọc phần như VS Code.
+- [x] 3.6 Kéo thả di chuyển cell; sort/remove duplicate lines; trim trailing whitespace;
       jump to bracket; column select.
-- [ ] 3.7 Kiểm chứng P2.
+- [x] 3.7 Kiểm chứng P2.
 
 ### Phase 4 — P3: nâng cao (tuỳ chọn)
 
@@ -285,12 +285,13 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 - [ ] 4.2 Snippets; live Markdown preview + confirm; outline; variable explorer; diff; run by line.
 - [ ] 4.3 Hồi quy toàn bộ + báo cáo RAM.
 
-## Hướng dẫn chi tiết cho agent tiếp theo (bắt đầu Phase 3 — P2)
+## Hướng dẫn chi tiết cho agent tiếp theo (Phase 3 — P2 đã xong; Phase 4 tuỳ chọn)
 
-P0 + P1 đã xong (chi tiết ở checklist + Progress log). Bước tiếp theo: Phase 3 (P2 command mode
-+ parity notebook, 3.1–3.7): mô hình chọn cell, phím command mode (J/K/↑/↓, Shift, Enter/Esc,
-A/B/dd/M/Y/L), Alt+↑/↓ di chuyển cell, copy/cut/paste cell, phím chạy, mở rộng find sang
-Markdown render/output, kéo thả + sort/trim/jump bracket/column select, rồi kiểm chứng P2.
+Ghi chú lịch sử (Phase 3 — P2 đã hoàn tất; xem checklist 3.1–3.7 và Progress log cuối):
+P0 + P1 trước đó đã xong; P2 bổ sung command mode (chọn cell, J/K/↑/↓, Shift, Enter/Esc,
+A/B/dd/M/Y/L), Alt+↑/↓ di chuyển, copy/cut/paste cell, phím chạy, find mở rộng sang Markdown
+render + output text, kéo thả cell, sort/trim/jump bracket/column select. Phase 4 (P3) là
+tuỳ chọn, chưa làm.
 
 Ghi chú lịch sử P1 (đã hoàn tất, giữ để tham khảo):
 
@@ -501,3 +502,22 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
   `notebook_full_width_reflows_live_during_width_animation` + thêm
   `notebook_output_render_cache_reused_across_width_changes`; `cargo test --locked -p winc-app --lib notebook`
   → **35/35 pass**; `cargo fmt --all`. Chưa build release/đo FPS GUI.
+- 2026-12-23 (P2 — hoàn tất Phase 3, 3.1–3.7): hoàn thiện command mode + parity notebook:
+  (3.1) `selected`/`selection_anchor`, chọn cell bằng click, Shift/Ctrl+click và viền/tô vùng chọn;
+  (3.2) phím command mode `j/k`, ↑/↓, Shift+↑/↓, `J/K`, Esc, `a`/`b`, `dd` (2s), `m`/`y`,
+  `l`/`L` (đưa `hidden_line_numbers` vào `ui_state_hash` để rebuild cache), Enter sửa;
+  (3.3) `Alt+↑/↓` và clipboard nội bộ cell giữ kind/source/metadata; (3.4) Ctrl+Enter,
+  Shift+Enter, Alt+Enter, Ctrl+Shift+Enter/R/I; (3.5) find quét source + Markdown render
+  (map nguồn, khử trùng với source) + output text (bỏ ANSI, HTML→Markdown, Markdown/JSON/plain,
+  traceback/error), nút lọc phần trên find bar với chu kỳ All→Source→Rendered→Output; điều hướng
+  output chỉ chọn cell/không mở edit, replace chỉ áp dụng source; (3.6) kéo thả cell bằng grip
+  (chọn khối, vẽ đường chèn), sort asc/desc, remove duplicate/blank lines, trim trailing
+  whitespace, jump to bracket, column select dùng `winc_core::transform` áp thành một bước undo.
+  Kiểm chứng: `cargo test --locked -p winc-app --lib notebook` → **43/43 pass** (thêm test app cho
+  drag/drop, edit action + undo, find rendered/output/filter/replace); full
+  `cargo test --locked -p winc-app --lib` → **448 passed, 0 failed, 6 ignored**;
+  `cargo fmt --all`; `cargo build --locked -p winc` thành công, không cảnh báo. GUI smoke trên
+  `train_minimal.ipynb` (không lưu): command mode `j` chọn cell viền xanh, Shift+↓ chọn 2 cell,
+  Ctrl+F `import` 1/12, nút lọc đổi trạng thái active và hiển thị "No results" ở phần không có
+  match rồi quay lại All 1/12. Đã tắt `winc.exe`; chưa build release/đo FPS lại phiên này.
+  Đã tick 3.1–3.7. Working tree chưa commit/push.

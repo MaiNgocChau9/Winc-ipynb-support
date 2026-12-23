@@ -751,6 +751,11 @@ enum Drag {
     NotebookCell {
         cell: usize,
     },
+    /// 拖动笔记本单元格调整顺序：按下的单元格和当前的插入位置（0 到格数之间）。
+    NotebookMove {
+        cell: usize,
+        target: usize,
+    },
     /// 拖动图片预览中的图片（`App::drag_picture`）；`at` 是上一次的鼠标位置（窗口坐标）。
     Picture {
         at: (f32, f32),

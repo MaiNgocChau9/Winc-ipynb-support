@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use winc_config::{AutoPair, AutoPairs};
-use winc_core::transform::Case;
+use winc_core::transform::{self, Case};
 
 /// 一个选择区：锚点与光标（字节偏移）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,24 @@ const MAX_UNDO_BYTES: usize = 1 << 20;
 /// 同时存在的选区（光标）数量上限。
 const MAX_CURSORS: usize = 256;
 
+/// 键盘列选择（`ColumnSelect*`）当前拖出的矩形：锚点行列、光标端行列和上次选区。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColumnBox {
+    anchor: (usize, usize),
+    head: (usize, usize),
+    selections: Vec<Selection>,
+    revision: u64,
+}
+
+/// 列选择扩展方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnStep {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 /// 光标撤销历史保存的状态数量上限。
 const MAX_CURSOR_HISTORY: usize = 128;
 
@@ -114,6 +132,8 @@ pub(crate) struct CellEdit {
     cursor_history: Vec<Vec<Selection>>,
     /// 扩大选区前的状态栈，供“缩小选区”逐级退回。
     expand_stack: Vec<Vec<Selection>>,
+    /// 最近一次键盘列选择的状态；选区或文字变化后自动失效。
+    column_box: Option<ColumnBox>,
     /// 上下移动时想要的列（字符数）；左右移动和编辑后清空。
     pub(crate) goal: Option<usize>,
     /// 单元格内的撤销栈。
@@ -176,6 +196,7 @@ impl CellEdit {
             extra: Vec::new(),
             cursor_history: Vec::new(),
             expand_stack: Vec::new(),
+            column_box: None,
             goal: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -738,6 +759,204 @@ impl CellEdit {
         }
         let inserted = format!("{tail}{head}");
         self.edit_range(start, end, &inserted, OP_OTHER, Some((end, end)));
+        true
+    }
+
+    /// 按 `descending` 排序选区覆盖的行；选区在一行之内（或没有选区）时排整个单元格。
+    /// 忽略大小写比较，相同的小写在前；倒序时整体反转。使用 `winc_core::transform` 的规则。
+    pub(crate) fn sort_lines(&mut self, descending: bool) -> bool {
+        let rope = ropey::Rope::from_str(&self.text);
+        let sel = self.core_selection(self.primary());
+        let tx = transform::sort_lines(&rope, sel, descending);
+        self.apply_core_transaction(tx)
+    }
+
+    /// 删除选区覆盖行（或整个单元格）里重复的行，保留第一次出现的行；行尾换行保持原位。
+    pub(crate) fn remove_duplicate_lines(&mut self) -> bool {
+        let rope = ropey::Rope::from_str(&self.text);
+        let sel = self.core_selection(self.primary());
+        let tx = transform::remove_duplicate_lines(&rope, sel);
+        self.apply_core_transaction(tx)
+    }
+
+    /// 删除选区覆盖行（或整个单元格）里的空行（只含空白也算空行）。
+    pub(crate) fn remove_blank_lines(&mut self) -> bool {
+        let rope = ropey::Rope::from_str(&self.text);
+        let sel = self.core_selection(self.primary());
+        let tx = transform::remove_blank_lines(&rope, sel);
+        self.apply_core_transaction(tx)
+    }
+
+    /// 删除每一行末尾的空格和制表符（全角空格视为内容）。
+    pub(crate) fn trim_trailing_whitespace(&mut self) -> bool {
+        let rope = ropey::Rope::from_str(&self.text);
+        let sel = self.core_selection(self.primary());
+        let tx = transform::trim_trailing_whitespace(&rope, sel);
+        self.apply_core_transaction(tx)
+    }
+
+    /// 跳到配对括号（`JumpToBracket`）：紧邻括号时跳到配对括号，否则跳到包住光标的左括号，
+    /// 外面没有时跳到之后第一个括号。返回是否移动了光标。
+    pub(crate) fn jump_to_bracket(&mut self) -> bool {
+        let rope = ropey::Rope::from_str(&self.text);
+        let pos = self.text[..boundary(&self.text, self.caret)]
+            .chars()
+            .count();
+        let Some(target) = transform::jump_to_bracket(&rope, pos) else {
+            return false;
+        };
+        let at = char_to_byte(&self.text, target);
+        if at == self.caret && !self.has_selection() {
+            return false;
+        }
+        self.move_to(at, false);
+        true
+    }
+
+    /// 键盘列选择：从锚点行列向 `step` 扩展矩形选区，每行各有一个选区，光标端所在行为主选区。
+    pub(crate) fn column_select(&mut self, step: ColumnStep) -> bool {
+        let (anchor, mut head) = match &self.column_box {
+            Some(boxed)
+                if boxed.revision == self.revision && boxed.selections == self.selections() =>
+            {
+                (boxed.anchor, boxed.head)
+            }
+            _ => {
+                let at = self.line_col(self.caret);
+                (at, at)
+            }
+        };
+        let last_line = self.line_col(self.text.len()).0;
+        match step {
+            ColumnStep::Up => head.0 = head.0.saturating_sub(1),
+            ColumnStep::Down => head.0 = (head.0 + 1).min(last_line),
+            ColumnStep::Left => head.1 = head.1.saturating_sub(1),
+            ColumnStep::Right => head.1 = head.1.saturating_add(1),
+        }
+        let first = anchor.0.min(head.0);
+        let last = anchor.0.max(head.0);
+        let left = anchor.1.min(head.1);
+        let right = anchor.1.max(head.1);
+        let line_len = |line: usize| {
+            let start = self.offset(line, 0);
+            let end = self.line_end(line);
+            self.text[start..end].chars().count()
+        };
+        // 框内所有行都比左边短时（包括零宽列），每行在行尾各放一个光标；否则短行跳过。
+        let all_short = (first..=last).all(|line| line_len(line) < left);
+        let narrow = left == right;
+        let mut selections: Vec<Selection> = Vec::new();
+        let mut primary = 0;
+        for line in first..=last {
+            let len = line_len(line);
+            let is_head = line == head.0;
+            if !is_head && !all_short && (narrow && len < left || !narrow && len <= left) {
+                continue;
+            }
+            if narrow && !all_short && len < left {
+                continue;
+            }
+            let start_col = left.min(len);
+            let end_col = right.min(len);
+            let sel = Selection::new(
+                self.offset(line, start_col),
+                self.offset(line, end_col.max(start_col)),
+            );
+            if is_head {
+                primary = selections.len();
+            }
+            selections.push(sel);
+        }
+        if selections.is_empty() {
+            return false;
+        }
+        let primary_sel = selections[primary];
+        let extra: Vec<Selection> = selections
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &sel)| (i != primary).then_some(sel))
+            .collect();
+        self.install_selections(primary_sel, extra);
+        self.stop_merge();
+        self.column_box = Some(ColumnBox {
+            anchor,
+            head,
+            selections: self.selections(),
+            revision: self.revision,
+        });
+        true
+    }
+
+    /// 主选区换成 `winc_core` 的字符偏移选区。
+    fn core_selection(&self, sel: Selection) -> winc_core::Selection {
+        let anchor = self.text[..boundary(&self.text, sel.anchor)]
+            .chars()
+            .count();
+        let head = self.text[..boundary(&self.text, sel.caret)].chars().count();
+        winc_core::Selection::new(anchor, head)
+    }
+
+    /// 应用 `winc_core::transform` 返回的事务：记成一步撤销，选区使用事务给出的新位置。
+    fn apply_core_transaction(&mut self, tx: Option<winc_core::Transaction>) -> bool {
+        let Some(tx) = tx else {
+            return false;
+        };
+        if tx.changes.is_empty() {
+            return false;
+        }
+        let original = self.text.clone();
+        let mut shift: isize = 0;
+        let mut deltas: Vec<Delta> = Vec::with_capacity(tx.changes.len());
+        for change in &tx.changes {
+            let orig_chars = change.start as isize - shift;
+            if orig_chars < 0 {
+                return false;
+            }
+            let from = char_to_byte(&original, orig_chars as usize);
+            let to = from + change.removed.len();
+            if to > original.len()
+                || !original.is_char_boundary(from)
+                || !original.is_char_boundary(to)
+            {
+                return false;
+            }
+            deltas.push(Delta {
+                from,
+                removed: original[from..to].to_owned(),
+                inserted: change.inserted.clone(),
+            });
+            shift +=
+                change.inserted.chars().count() as isize - change.removed.chars().count() as isize;
+        }
+        let mut next = String::with_capacity(original.len());
+        let mut last = 0;
+        for delta in &deltas {
+            if delta.from < last {
+                return false;
+            }
+            next.push_str(&original[last..delta.from]);
+            next.push_str(&delta.inserted);
+            last = delta.from + delta.removed.len();
+        }
+        next.push_str(&original[last..]);
+        let anchor = char_to_byte(&next, tx.after.anchor);
+        let caret = char_to_byte(&next, tx.after.head);
+        let before = self.selections();
+        self.redo.clear();
+        self.undo.push(EditOp {
+            deltas,
+            before,
+            after: vec![Selection::new(anchor, caret)],
+            kind: OP_OTHER,
+        });
+        trim_stack(&mut self.undo);
+        self.text = next;
+        self.anchor = anchor;
+        self.caret = caret;
+        self.extra.clear();
+        self.expand_stack.clear();
+        self.goal = None;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -2695,6 +2914,13 @@ pub(crate) fn boundary(text: &str, at: usize) -> usize {
     at
 }
 
+/// 第 `index` 个字符处的字节偏移（超过末尾时返回 `text.len()`）。
+fn char_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
 /// 按词移动时的字符类别：空白 0、标点 1、词（字母、数字、`_`）2。
 fn word_class(c: char) -> u8 {
     if c.is_whitespace() {
@@ -3366,5 +3592,103 @@ mod tests {
         e.select_range(0, 2);
         assert!(!e.transpose_chars());
         assert_eq!(e.text, "abc");
+    }
+
+    #[test]
+    fn sort_remove_and_trim_lines_with_undo() {
+        // 整格排序：忽略大小写，倒序为反转；一步撤销恢复原文和选区。
+        let mut e = edit("b\nA\na\nB");
+        assert!(e.sort_lines(false));
+        assert_eq!(e.text, "a\nA\nb\nB");
+        // 已排好序时不记录改动。
+        assert!(!e.sort_lines(false));
+        assert!(e.undo());
+        assert_eq!(e.text, "b\nA\na\nB");
+        assert!(e.sort_lines(true));
+        assert_eq!(e.text, "B\nb\nA\na");
+        // 选区只覆盖两行时只排这两行。
+        let mut e = edit("c\nb\na");
+        e.select_range(0, 3);
+        assert!(e.sort_lines(false));
+        assert_eq!(e.text, "b\nc\na");
+
+        // 删除重复行（保留第一次出现）与删除空行（只含空白也算）。
+        let mut e = edit("a\nb\na\nc\nb");
+        assert!(e.remove_duplicate_lines());
+        assert_eq!(e.text, "a\nb\nc");
+        assert!(!e.remove_duplicate_lines());
+        let mut e = edit("a\nb\na\n");
+        assert!(e.remove_duplicate_lines());
+        assert_eq!(e.text, "a\nb\n");
+        let mut e = edit("a\n\n \nb\n");
+        assert!(e.remove_blank_lines());
+        assert_eq!(e.text, "a\nb\n");
+        assert!(e.undo());
+        assert_eq!(e.text, "a\n\n \nb\n");
+
+        // 删除行尾空格与制表符，不动行首缩进和全角空格，撤销恢复。
+        let mut e = edit("a  \nb\t\n  c\n\u{3000} ");
+        assert!(e.trim_trailing_whitespace());
+        assert_eq!(e.text, "a\nb\n  c\n\u{3000}");
+        assert!(e.undo());
+        assert_eq!(e.text, "a  \nb\t\n  c\n\u{3000} ");
+    }
+
+    #[test]
+    fn jump_to_matching_bracket() {
+        let mut e = edit("fn(a[b])");
+        e.move_to(2, false);
+        assert!(e.jump_to_bracket());
+        assert_eq!(e.caret, 7);
+        // 光标在右括号之前时先看左侧的 `]`；越过右括号后跳回 `(`。
+        assert!(e.jump_to_bracket());
+        assert_eq!(e.caret, 4);
+        e.move_to(8, false);
+        assert!(e.jump_to_bracket());
+        assert_eq!(e.caret, 2);
+        // 不在括号旁：跳到包住光标的左括号；外面没有时跳到之后第一个括号。
+        let mut e = edit("x (a b) y");
+        e.move_to(4, false);
+        assert!(e.jump_to_bracket());
+        assert_eq!(e.caret, 2);
+        e.move_to(9, false);
+        assert!(!e.jump_to_bracket());
+        // 没有括号时不动。
+        let mut e = edit("abc");
+        e.move_to(1, false);
+        assert!(!e.jump_to_bracket());
+        assert_eq!(e.caret, 1);
+    }
+
+    #[test]
+    fn column_select_builds_rectangular_selections() {
+        let mut e = edit("abcd\nab\nefgh");
+        e.move_to(1, false);
+        assert!(e.column_select(ColumnStep::Down));
+        assert_eq!(e.selections().len(), 2);
+        assert!(e.column_select(ColumnStep::Right));
+        assert!(e.column_select(ColumnStep::Down));
+        let sels = e.selections();
+        assert_eq!(sels.len(), 3);
+        // 光标端所在行（第三行）是主选区，其余按行号排列。
+        assert_eq!(sels[0].start(), 9);
+        assert_eq!(sels[0].end(), 10);
+        assert_eq!(sels[1].start(), 1);
+        assert_eq!(sels[1].end(), 2);
+        assert_eq!(sels[2].start(), 6);
+        assert_eq!(sels[2].end(), 7);
+        e.insert_typed("X");
+        assert_eq!(e.text, "aXcd\naX\neXgh");
+        // 撤销一步恢复全部三处。
+        assert!(e.undo());
+        assert_eq!(e.text, "abcd\nab\nefgh");
+        assert_eq!(e.selections().len(), 3);
+        // 选区变化后重新从光标所在行列开始。
+        e.move_to(0, false);
+        assert!(e.column_select(ColumnStep::Down));
+        let sels = e.selections();
+        assert_eq!(sels.len(), 2);
+        assert_eq!(sels[0], Selection::caret(5));
+        assert_eq!(sels[1], Selection::caret(0));
     }
 }

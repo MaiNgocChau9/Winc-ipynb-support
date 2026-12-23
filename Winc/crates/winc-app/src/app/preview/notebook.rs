@@ -21,7 +21,7 @@ use winc_core::transform::Case;
 use winc_editor::{Command, DocumentId, PreviewKind};
 use winc_i18n::t;
 use winc_keymap::Lookup;
-use winc_notebook::{CellKind, Limits, Notebook, Output, Rendered, StyledText};
+use winc_notebook::{Cell, CellKind, Limits, Notebook, Output, Rendered, StyledText};
 use winc_preview::image::{Picture, Pixels};
 use winc_syntax::Token;
 use winc_typeset::{LaidBlock, Memo};
@@ -30,7 +30,7 @@ use crate::app::input::keyboard::EditorKey;
 use crate::app::terminal::python::found::{self, Places};
 use crate::app::workspace::picker::home_dir;
 use crate::app::{App, Focus, ScrollTarget, UserEvent};
-use edit::CellEdit;
+use edit::{CellEdit, ColumnStep};
 use find::NotebookFind;
 use kernel::{KernelClient, KernelEvent, Runtime};
 
@@ -248,6 +248,8 @@ pub(crate) struct CellSlot {
     pub(crate) lines: usize,
     /// 是否是可以编辑源码的单元格（代码、Markdown、原始文本）。
     pub(crate) editable: bool,
+    /// 拖动排序用的把手区域。
+    pub(crate) grip: Rect,
 }
 
 /// 当前窗格的笔记本预览状态：滚动位置、输入几何、排版缓存和图片缓存。
@@ -271,6 +273,16 @@ pub(crate) struct NotebookPreview {
     pub(crate) edit: Option<CellEdit>,
     /// 键盘操作（运行、插入、删除）针对的单元格。
     pub(crate) focus: Option<usize>,
+    /// 命令模式下选中的单元格（已排序、去重，包含 `focus`）。
+    pub(crate) selected: Vec<usize>,
+    /// `Shift+↑/↓` 扩展选区时的起点。
+    pub(crate) selection_anchor: Option<usize>,
+    /// 命令模式里等待第二个键（如 `dd`）以及等待开始的时间。
+    pub(crate) pending_cell_key: Option<(char, std::time::Instant)>,
+    /// 笔记本内部复制的单元格（保留类型、源码与元数据）。
+    pub(crate) cell_clipboard: Vec<Cell>,
+    /// 不显示行号的单元格。
+    pub(crate) hidden_line_numbers: std::collections::HashSet<usize>,
     /// 执行代码用的内核。
     pub(crate) kernel: KernelSession,
     /// 正在执行的单元格的输出或状态变化时递增，使排版缓存重建。
@@ -299,6 +311,11 @@ impl Default for NotebookPreview {
             outputs: Vec::new(),
             edit: None,
             focus: None,
+            selected: Vec::new(),
+            selection_anchor: None,
+            pending_cell_key: None,
+            cell_clipboard: Vec::new(),
+            hidden_line_numbers: std::collections::HashSet::new(),
             kernel: KernelSession::default(),
             live_version: 0,
             outputs_collapsed: std::collections::HashSet::new(),
@@ -1077,7 +1094,7 @@ impl App {
             } else {
                 cell
             };
-            self.preview.notebook.focus = Some(next);
+            self.notebook_set_focus(Some(next));
             self.request_redraw();
             return;
         }
@@ -1089,7 +1106,7 @@ impl App {
         if !already && !session.queue.contains(&cell) {
             session.queue.push_back(cell);
         }
-        self.preview.notebook.focus = Some(cell);
+        self.notebook_set_focus(Some(cell));
         self.notebook_pump();
         if advance {
             let next = if cell + 1 < notebook.cells.len() {
@@ -1097,7 +1114,7 @@ impl App {
             } else {
                 cell
             };
-            self.preview.notebook.focus = Some(next);
+            self.notebook_set_focus(Some(next));
         }
         self.request_redraw();
     }
@@ -1171,7 +1188,7 @@ impl App {
         let Some(source) = notebook.cells.get(cell).map(|c| c.source.clone()) else {
             return;
         };
-        self.preview.notebook.focus = Some(cell);
+        self.notebook_set_focus(Some(cell));
         if let Some(edit) = self.preview.notebook.edit.as_mut()
             && edit.cell == cell
         {
@@ -1183,13 +1200,118 @@ impl App {
         self.request_redraw();
     }
 
-    /// 在活跃单元格下方插入一个空单元格（Markdown 或代码）并开始编辑。
-    fn notebook_add_cell(&mut self, cell: usize, markdown: bool) {
+    /// 同步命令模式的选中列表与焦点：去掉越界项，保证 `focus` 在选中列表里。
+    fn notebook_normalize_selection(&mut self, count: usize) {
+        let notebook = &mut self.preview.notebook;
+        notebook.selected.retain(|&cell| cell < count);
+        notebook.selected.sort_unstable();
+        notebook.selected.dedup();
+        if let Some(focus) = notebook.focus
+            && focus >= count
+        {
+            notebook.focus = None;
+        }
+        if notebook.selected.is_empty() {
+            if let Some(focus) = notebook.focus {
+                notebook.selected.push(focus);
+            }
+            notebook.selection_anchor = notebook.focus;
+        } else {
+            if let Some(focus) = notebook.focus {
+                if !notebook.selected.contains(&focus) {
+                    notebook.focus = Some(notebook.selected[0]);
+                }
+            } else {
+                notebook.focus = Some(notebook.selected[0]);
+            }
+            if notebook
+                .selection_anchor
+                .is_none_or(|anchor| anchor >= count)
+            {
+                notebook.selection_anchor = notebook.focus;
+            }
+        }
+    }
+
+    /// 设置当前焦点格并同步命令模式选区（不滚动）。
+    fn notebook_set_focus(&mut self, cell: Option<usize>) {
+        self.preview.notebook.focus = cell;
+        self.preview.notebook.selected = cell.into_iter().collect();
+        self.preview.notebook.selection_anchor = cell;
+    }
+
+    /// 命令模式下当前选中的单元格；没有选中时返回焦点格。
+    pub(crate) fn notebook_selected_cells(&self) -> Vec<usize> {
+        if !self.preview.notebook.selected.is_empty() {
+            return self.preview.notebook.selected.clone();
+        }
+        self.preview.notebook.focus.into_iter().collect()
+    }
+
+    /// 选中第 `cell` 格；`extend` 为真时从锚点扩展到该格。
+    fn notebook_select_cell(&mut self, cell: usize, extend: bool) {
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let count = notebook.cells.len();
+        if count == 0 {
+            return;
+        }
+        let cell = cell.min(count - 1);
+        let state = &mut self.preview.notebook;
+        if extend {
+            let anchor = state.selection_anchor.or(state.focus).unwrap_or(cell);
+            let anchor = anchor.min(count - 1);
+            let (lo, hi) = if anchor <= cell {
+                (anchor, cell)
+            } else {
+                (cell, anchor)
+            };
+            state.selected = (lo..=hi).collect();
+            state.selection_anchor = Some(anchor);
+            state.focus = Some(cell);
+        } else {
+            state.selected = vec![cell];
+            state.selection_anchor = Some(cell);
+            state.focus = Some(cell);
+        }
+        self.notebook_scroll_to_cell(cell);
+        self.request_redraw();
+    }
+
+    /// 命令模式上下移动选中单元格：`delta` 为 -1/1；`extend` 为真时扩展多选。
+    fn notebook_move_selection(&mut self, delta: isize, extend: bool) {
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let count = notebook.cells.len();
+        if count == 0 {
+            return;
+        }
+        let Some(current) = self
+            .preview
+            .notebook
+            .focus
+            .or_else(|| self.preview.notebook.selected.first().copied())
+        else {
+            let cell = if delta < 0 { count - 1 } else { 0 };
+            self.notebook_select_cell(cell, false);
+            return;
+        };
+        let next = (current as isize + delta).clamp(0, count as isize - 1) as usize;
+        if !extend && next == current && self.preview.notebook.focus == Some(current) {
+            return;
+        }
+        self.notebook_select_cell(next, extend);
+    }
+
+    /// 在 `at` 处插入一个空单元格（Markdown 或代码）、选中并开始编辑。
+    fn notebook_insert_cell(&mut self, at: usize, markdown: bool) {
         self.notebook_commit_edit();
         let Some(notebook) = self.active_notebook() else {
             return;
         };
-        let at = (cell + 1).min(notebook.cells.len());
+        let at = at.min(notebook.cells.len());
         let mut notebook = (*notebook).clone();
         let fresh = if markdown {
             winc_notebook::new_markdown_cell()
@@ -1198,41 +1320,398 @@ impl App {
         };
         let at = notebook.insert_cell(at, fresh);
         if self.rewrite_notebook(notebook) {
-            self.notebook_reset_output_state();
-            self.preview.notebook.focus = Some(at);
+            self.notebook_reset_cell_ui();
+            let len = self
+                .active_notebook()
+                .map(|notebook| notebook.cells.len())
+                .unwrap_or(at + 1);
+            self.notebook_normalize_selection(len);
+            self.notebook_select_cell(at, false);
             self.preview.notebook.edit = Some(CellEdit::new(at, String::new(), 0));
             self.request_redraw();
         }
     }
 
-    /// 把第 `cell` 格上移（`delta < 0`）或下移（`delta > 0`）一格，并写回文档。
-    fn notebook_move_cell(&mut self, cell: usize, delta: i32) {
+    /// 在活跃单元格下方插入一个空单元格（Markdown 或代码）并开始编辑。
+    fn notebook_add_cell(&mut self, cell: usize, markdown: bool) {
+        self.notebook_insert_cell(cell.saturating_add(1), markdown);
+    }
+
+    /// 删除当前选中的单元格（至少保留一个空代码格）。
+    fn notebook_delete_selected(&mut self) {
         self.notebook_commit_edit();
         let Some(notebook) = self.active_notebook() else {
             return;
         };
         let len = notebook.cells.len();
-        let target = if delta < 0 {
-            cell.checked_sub(1)
-        } else if delta > 0 {
-            (cell + 1 < len).then_some(cell + 1)
-        } else {
-            None
-        };
-        let Some(target) = target else {
-            return;
-        };
-        let mut notebook = (*notebook).clone();
-        if notebook.cells.get(cell).is_none() || notebook.cells.get(target).is_none() {
+        let mut cells = self.notebook_selected_cells();
+        cells.retain(|&cell| cell < len);
+        cells.sort_unstable();
+        cells.dedup();
+        if cells.is_empty() || len == 0 {
             return;
         }
-        notebook.cells.swap(cell, target);
-        if self.rewrite_notebook(notebook) {
-            self.notebook_reset_output_state();
-            self.preview.notebook.focus = Some(target);
+        if cells.len() >= len {
+            // 全部删掉时留下一个空代码格，避免出现没有单元格的笔记本。
+            let mut notebook = (*notebook).clone();
+            notebook.cells.clear();
+            notebook.cells.push(winc_notebook::new_code_cell());
             self.preview.notebook.edit = None;
+            self.notebook_reset_cell_ui();
+            if self.rewrite_notebook(notebook) {
+                self.preview.notebook.focus = Some(0);
+                self.preview.notebook.selected = vec![0];
+                self.preview.notebook.selection_anchor = Some(0);
+                self.request_redraw();
+            }
+            return;
+        }
+        let first = cells[0];
+        let new_len = len - cells.len();
+        let mut notebook = (*notebook).clone();
+        for &cell in cells.iter().rev() {
+            notebook.remove_cell(cell);
+        }
+        self.preview.notebook.edit = None;
+        self.notebook_reset_cell_ui();
+        if self.rewrite_notebook(notebook) {
+            let focus = first.min(new_len.saturating_sub(1));
+            self.preview.notebook.focus = Some(focus);
+            self.preview.notebook.selected = vec![focus];
+            self.preview.notebook.selection_anchor = Some(focus);
             self.request_redraw();
         }
+    }
+
+    /// 把选中的单元格上移（`delta < 0`）或下移（`delta > 0`）一格，并写回文档。
+    fn notebook_move_cells(&mut self, delta: i32) {
+        self.notebook_commit_edit();
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        if delta == 0 || notebook.cells.len() <= 1 {
+            return;
+        }
+        let len = notebook.cells.len();
+        let mut cells = self.notebook_selected_cells();
+        cells.retain(|&cell| cell < len);
+        cells.sort_unstable();
+        cells.dedup();
+        if cells.is_empty() {
+            return;
+        }
+        let first = cells[0];
+        let last = *cells.last().unwrap();
+        let count = last - first + 1;
+        let target = if delta < 0 {
+            match first.checked_sub(1) {
+                Some(at) => at,
+                None => return,
+            }
+        } else if last + 1 < len {
+            first + 1
+        } else {
+            return;
+        };
+        let focus = self.preview.notebook.focus.unwrap_or(first);
+        let focus_offset = focus.saturating_sub(first).min(count.saturating_sub(1));
+        let mut notebook = (*notebook).clone();
+        let moved: Vec<winc_notebook::Cell> = notebook.cells.drain(first..=last).collect();
+        let insert_at = target.min(notebook.cells.len());
+        notebook.cells.splice(insert_at..insert_at, moved);
+        let new_first = insert_at;
+        let new_focus = (new_first + focus_offset).min(len - 1);
+        let anchor_offset = self
+            .preview
+            .notebook
+            .selection_anchor
+            .map(|anchor| anchor.saturating_sub(first).min(count - 1));
+        self.preview.notebook.edit = None;
+        self.notebook_reset_cell_ui();
+        if self.rewrite_notebook(notebook) {
+            self.preview.notebook.focus = Some(new_focus);
+            self.preview.notebook.selected = (new_first..new_first + count).collect();
+            self.preview.notebook.selection_anchor = anchor_offset.map(|offset| new_first + offset);
+            self.request_redraw();
+        }
+    }
+
+    /// 把包含 `cell` 的选中单元格整体移到插入位置 `target`（0 到格数之间）。
+    fn notebook_move_cells_to(&mut self, cell: usize, target: usize) {
+        self.notebook_commit_edit();
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let len = notebook.cells.len();
+        if len <= 1 {
+            return;
+        }
+        let mut cells = self.notebook_selected_cells();
+        cells.retain(|&index| index < len);
+        if cells.is_empty() || !cells.contains(&cell) {
+            cells = vec![cell.min(len - 1)];
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        let first = cells[0];
+        let last = *cells.last().unwrap();
+        let count = last - first + 1;
+        let target = target.min(len);
+        // 放回原位（选区前或选区后紧邻）以及选区内部都不移动。
+        let insert_at = if target <= first {
+            target
+        } else if target > last + 1 {
+            target - count
+        } else {
+            return;
+        };
+        if insert_at == first {
+            return;
+        }
+        let focus = self.preview.notebook.focus.unwrap_or(cell);
+        let focus_offset = focus.saturating_sub(first).min(count - 1);
+        let anchor_offset = self
+            .preview
+            .notebook
+            .selection_anchor
+            .map(|anchor| anchor.saturating_sub(first).min(count - 1));
+        let mut notebook = (*notebook).clone();
+        let moved: Vec<winc_notebook::Cell> = notebook.cells.drain(first..=last).collect();
+        let insert_at = insert_at.min(notebook.cells.len());
+        notebook.cells.splice(insert_at..insert_at, moved);
+        let new_focus = (insert_at + focus_offset).min(len - 1);
+        self.preview.notebook.edit = None;
+        self.notebook_reset_cell_ui();
+        if self.rewrite_notebook(notebook) {
+            self.preview.notebook.focus = Some(new_focus);
+            self.preview.notebook.selected = (insert_at..insert_at + count).collect();
+            self.preview.notebook.selection_anchor = anchor_offset.map(|offset| insert_at + offset);
+            self.request_redraw();
+        }
+    }
+
+    /// 鼠标拖动到 `y` 时，按各单元格的中线算出插入位置。
+    fn notebook_drop_target_at(&self, y: f32) -> usize {
+        for slot in &self.preview.notebook.layout.cells {
+            if y < slot.card.y + slot.card.h / 2.0 {
+                return slot.cell;
+            }
+        }
+        self.preview.notebook.layout.cells.len()
+    }
+
+    /// 拖动单元格期间更新目标插入位置并重绘插入指示线。
+    pub(crate) fn notebook_drag_move(&mut self, y: f32) {
+        let crate::app::Drag::NotebookMove { cell, target } = self.pointer.drag else {
+            return;
+        };
+        let next = self.notebook_drop_target_at(y);
+        if next != target {
+            self.pointer.drag = crate::app::Drag::NotebookMove { cell, target: next };
+            self.request_redraw();
+        }
+    }
+
+    /// 松开鼠标时把拖动的单元格放到目标位置。
+    pub(crate) fn notebook_finish_move(&mut self) {
+        let crate::app::Drag::NotebookMove { cell, target } = self.pointer.drag else {
+            return;
+        };
+        self.notebook_move_cells_to(cell, target);
+    }
+
+    /// 正在拖动单元格时返回目标插入位置，供绘制插入指示线。
+    pub(crate) fn notebook_drag_target(&self) -> Option<usize> {
+        match self.pointer.drag {
+            crate::app::Drag::NotebookMove { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    /// 把选中的单元格改成 Markdown（`true`）或代码（`false`）。
+    fn notebook_change_cell_kind(&mut self, markdown: bool) {
+        self.notebook_commit_edit();
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let len = notebook.cells.len();
+        let mut cells = self.notebook_selected_cells();
+        cells.retain(|&cell| cell < len);
+        cells.sort_unstable();
+        cells.dedup();
+        if cells.is_empty() {
+            return;
+        }
+        let mut notebook = (*notebook).clone();
+        let mut changed = false;
+        for cell in cells {
+            let Some(target) = notebook.cells.get_mut(cell) else {
+                continue;
+            };
+            let want = if markdown {
+                CellKind::Markdown
+            } else {
+                CellKind::Code
+            };
+            if target.kind == want {
+                continue;
+            }
+            target.kind = want;
+            if markdown {
+                target.outputs.clear();
+                target.outputs_truncated = false;
+                target.execution_count = None;
+            } else {
+                target.attachments.clear();
+            }
+            changed = true;
+        }
+        if changed && self.rewrite_notebook(notebook) {
+            self.notebook_reset_output_state();
+            self.notebook_normalize_selection(len);
+            self.request_redraw();
+        }
+    }
+
+    /// 命令模式复制选中单元格到内部剪贴板；`cut` 为真时同时删除。
+    fn notebook_copy_cells(&mut self, cut: bool) {
+        self.notebook_commit_edit();
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let cells = self.notebook_selected_cells();
+        let copied: Vec<winc_notebook::Cell> = cells
+            .iter()
+            .filter_map(|&cell| notebook.cells.get(cell).cloned())
+            .collect();
+        if copied.is_empty() {
+            return;
+        }
+        self.preview.notebook.cell_clipboard = copied;
+        if cut {
+            self.notebook_delete_selected();
+        }
+        self.request_redraw();
+    }
+
+    /// 把内部剪贴板的单元格粘贴到选区下方并选中粘贴结果。
+    fn notebook_paste_cells(&mut self) {
+        self.notebook_commit_edit();
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        if self.preview.notebook.cell_clipboard.is_empty() || notebook.cells.len() == 0 {
+            return;
+        }
+        let cells = self.notebook_selected_cells();
+        let len = notebook.cells.len();
+        let after = cells
+            .iter()
+            .copied()
+            .filter(|&cell| cell < len)
+            .max()
+            .or(self.preview.notebook.focus)
+            .unwrap_or(len - 1);
+        let at = (after + 1).min(len);
+        let pasted = self.preview.notebook.cell_clipboard.clone();
+        let count = pasted.len();
+        let mut notebook = (*notebook).clone();
+        for (offset, cell) in pasted.into_iter().enumerate() {
+            notebook.insert_cell(at + offset, cell);
+        }
+        self.preview.notebook.edit = None;
+        self.notebook_reset_cell_ui();
+        if self.rewrite_notebook(notebook) {
+            let new_len = self
+                .active_notebook()
+                .map(|notebook| notebook.cells.len())
+                .unwrap_or(at + count);
+            self.notebook_normalize_selection(new_len);
+            let focus = at.min(new_len.saturating_sub(1));
+            self.preview.notebook.focus = Some(focus);
+            self.preview.notebook.selected = (at..at + count).collect();
+            self.preview.notebook.selection_anchor = Some(focus);
+            self.notebook_scroll_to_cell(focus);
+            self.request_redraw();
+        }
+    }
+
+    /// 切换行号显示：`all` 为真时切换所有单元格，否则切换当前选中的单元格。
+    fn notebook_toggle_line_numbers(&mut self, all: bool) {
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let len = notebook.cells.len();
+        if len == 0 {
+            return;
+        }
+        if all {
+            let hidden = &mut self.preview.notebook.hidden_line_numbers;
+            hidden.retain(|&cell| cell < len);
+            if hidden.len() == len {
+                hidden.clear();
+            } else {
+                *hidden = (0..len).collect();
+            }
+        } else {
+            let cells = self.notebook_selected_cells();
+            let hidden = &mut self.preview.notebook.hidden_line_numbers;
+            for cell in cells {
+                if cell >= len {
+                    continue;
+                }
+                if !hidden.remove(&cell) {
+                    hidden.insert(cell);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// 在命令模式运行选中的代码格；`advance` 为真时运行后把焦点移到下一格。
+    fn notebook_run_selection(&mut self, advance: bool) {
+        let Some(notebook) = self.active_notebook() else {
+            return;
+        };
+        let len = notebook.cells.len();
+        if len == 0 {
+            return;
+        }
+        let cells = self.notebook_selected_cells();
+        let focus = self
+            .preview
+            .notebook
+            .focus
+            .or_else(|| cells.first().copied())
+            .unwrap_or(0);
+        for &cell in &cells {
+            if notebook
+                .cells
+                .get(cell)
+                .is_some_and(|cell| cell.kind.is_code())
+            {
+                self.notebook_run(cell, false);
+            }
+        }
+        if advance {
+            let next = (focus + 1).min(len - 1);
+            self.notebook_select_cell(next, false);
+        }
+    }
+
+    /// 命令模式 `Alt+Enter`：运行当前格，在下方插入新代码格并进入编辑。
+    fn notebook_run_and_insert_below(&mut self) {
+        let Some(focus) = self.preview.notebook.focus else {
+            return;
+        };
+        self.notebook_run(focus, false);
+        self.notebook_insert_cell(focus + 1, false);
+    }
+
+    /// 清空与单元格序号有关的界面状态（插入、移动、删除后调用）。
+    fn notebook_reset_cell_ui(&mut self) {
+        self.notebook_reset_output_state();
+        self.preview.notebook.hidden_line_numbers.clear();
     }
 
     /// 清空与单元格序号有关的输出界面状态（插入、移动、删除后调用）。
@@ -1346,24 +1825,16 @@ impl App {
         self.request_redraw();
     }
 
-    /// 删除第 `cell` 格并写回文档。
+    /// 选中并删除第 `cell` 格（写回文档）。
     fn notebook_delete_cell(&mut self, cell: usize) {
-        self.notebook_commit_edit();
-        let Some(notebook) = self.active_notebook() else {
-            return;
-        };
-        if notebook.cells.len() <= 1 || cell >= notebook.cells.len() {
-            return;
-        }
-        self.preview.notebook.edit = None;
-        let mut notebook = (*notebook).clone();
-        notebook.remove_cell(cell);
-        self.notebook_reset_output_state();
-        let focus = cell.min(notebook.cells.len().saturating_sub(1));
-        if self.rewrite_notebook(notebook) {
-            self.preview.notebook.focus = Some(focus);
-            self.request_redraw();
-        }
+        self.notebook_select_cell(cell, false);
+        self.notebook_delete_selected();
+    }
+
+    /// 选中第 `cell` 格并上移/下移一格。
+    fn notebook_move_cell(&mut self, cell: usize, delta: i32) {
+        self.notebook_select_cell(cell, false);
+        self.notebook_move_cells(delta);
     }
 
     /// 收取内核事件，更新正在执行的单元格和输出；内核退出时进入失败状态。
@@ -1560,6 +2031,29 @@ impl App {
             self.preview.notebook.kernel.picker = None;
             self.request_redraw();
         }
+        // 拖动单元格的把手：按下后按住鼠标可把选中的单元格移到别处。
+        if let Some(slot) = self
+            .preview
+            .notebook
+            .layout
+            .cells
+            .iter()
+            .find(|slot| slot.grip.contains(x, y))
+            .copied()
+        {
+            self.notebook_commit_edit();
+            if !self.preview.notebook.selected.contains(&slot.cell) {
+                self.preview.notebook.selected = vec![slot.cell];
+                self.preview.notebook.selection_anchor = Some(slot.cell);
+            }
+            self.preview.notebook.focus = Some(slot.cell);
+            self.pointer.drag = crate::app::Drag::NotebookMove {
+                cell: slot.cell,
+                target: slot.cell,
+            };
+            self.request_redraw();
+            return;
+        }
         // 工具栏、状态栏、右侧操作栏和单元格上的按钮。
         let pressed = self
             .preview
@@ -1618,9 +2112,40 @@ impl App {
             .find(|slot| slot.card.contains(x, y))
             .copied();
         if let Some(slot) = slot {
+            let already = self
+                .preview
+                .notebook
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.cell == slot.cell);
+            let shift_click = self.pointer.modifiers.shift_key();
+            let ctrl_click = self.pointer.modifiers.control_key();
+            // 未在编辑时，Shift/Ctrl+点击按命令模式扩展单元格选区。
+            if !already && (shift_click || ctrl_click) && !self.pointer.modifiers.alt_key() {
+                self.notebook_commit_edit();
+                if ctrl_click && !shift_click {
+                    let mut selected = self.preview.notebook.selected.clone();
+                    if let Some(pos) = selected.iter().position(|&cell| cell == slot.cell) {
+                        selected.remove(pos);
+                    } else {
+                        selected.push(slot.cell);
+                    }
+                    selected.sort_unstable();
+                    selected.dedup();
+                    self.preview.notebook.focus = Some(slot.cell);
+                    self.preview.notebook.selected = selected;
+                    if self.preview.notebook.selection_anchor.is_none() {
+                        self.preview.notebook.selection_anchor = Some(slot.cell);
+                    }
+                    self.request_redraw();
+                } else {
+                    self.notebook_select_cell(slot.cell, true);
+                }
+                return;
+            }
             if !slot.editable {
                 self.notebook_commit_edit();
-                self.preview.notebook.focus = Some(slot.cell);
+                self.notebook_set_focus(Some(slot.cell));
                 self.request_redraw();
                 return;
             }
@@ -1631,16 +2156,10 @@ impl App {
                 return;
             };
             let markdown = matches!(cell.kind, CellKind::Markdown);
-            let already = self
-                .preview
-                .notebook
-                .edit
-                .as_ref()
-                .is_some_and(|edit| edit.cell == slot.cell);
             // Markdown 单元格：单击只选中，双击才进入编辑。
             if markdown && !already && count < 2 {
                 self.notebook_commit_edit();
-                self.preview.notebook.focus = Some(slot.cell);
+                self.notebook_set_focus(Some(slot.cell));
                 self.request_redraw();
                 return;
             }
@@ -1696,7 +2215,7 @@ impl App {
         }
         // 点在空白处：结束编辑，清除选中。
         self.notebook_commit_edit();
-        self.preview.notebook.focus = None;
+        self.notebook_set_focus(None);
         self.request_redraw();
     }
 
@@ -1746,7 +2265,7 @@ impl App {
     /// 对正在编辑的单元格执行键位表里的编辑命令 `action`；返回是否已处理。
     ///
     /// 不认识的命令不执行也不报错：调用方对编辑分组的命令一律吞掉，避免落到 JSON 源码上。
-    fn notebook_edit_action(&mut self, action: winc_keymap::Action) -> bool {
+    pub(in crate::app) fn notebook_edit_action(&mut self, action: winc_keymap::Action) -> bool {
         use winc_keymap::Action::*;
         if matches!(action, Copy | Cut | Paste) {
             return self.notebook_clipboard_action(action);
@@ -1790,6 +2309,36 @@ impl App {
                 }
                 TransposeLetters => {
                     edit.transpose_chars();
+                }
+                SortLinesAscending => {
+                    edit.sort_lines(false);
+                }
+                SortLinesDescending => {
+                    edit.sort_lines(true);
+                }
+                RemoveDuplicateLines => {
+                    edit.remove_duplicate_lines();
+                }
+                RemoveBlankLines => {
+                    edit.remove_blank_lines();
+                }
+                TrimTrailingWhitespace => {
+                    edit.trim_trailing_whitespace();
+                }
+                JumpToBracket => {
+                    edit.jump_to_bracket();
+                }
+                ColumnSelectUp => {
+                    edit.column_select(ColumnStep::Up);
+                }
+                ColumnSelectDown => {
+                    edit.column_select(ColumnStep::Down);
+                }
+                ColumnSelectLeft => {
+                    edit.column_select(ColumnStep::Left);
+                }
+                ColumnSelectRight => {
+                    edit.column_select(ColumnStep::Right);
                 }
                 DeleteLine => edit.delete_line(),
                 DeleteAllLeft => edit.delete_to_line_start(),
@@ -1876,6 +2425,192 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// 命令模式（不在编辑单元格时）的按键：单元格选择、增删、改类型、移动、剪贴板与运行。
+    fn notebook_command_key(&mut self, event: &EditorKey, cmd: bool) -> bool {
+        let key = event.key;
+        let shift = self.pointer.modifiers.shift_key();
+        let alt = self.pointer.modifiers.alt_key();
+        let Some(notebook) = self.active_notebook() else {
+            return false;
+        };
+        let count = notebook.cells.len();
+        if count == 0 {
+            return false;
+        }
+
+        // 等待第二个 `d`：2 秒内再按 `d` 删除选中的单元格。
+        if let Some((pending, at)) = self.preview.notebook.pending_cell_key.take()
+            && pending == 'd'
+            && at.elapsed() <= std::time::Duration::from_secs(2)
+            && !cmd
+            && !alt
+            && matches!(key, Key::Character(c) if c == "d")
+        {
+            self.notebook_delete_selected();
+            return true;
+        }
+
+        if cmd {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    if shift {
+                        self.notebook_run_all();
+                    } else {
+                        self.notebook_run_selection(false);
+                    }
+                    return true;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                    self.notebook_copy_cells(false);
+                    return true;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("x") => {
+                    self.notebook_copy_cells(true);
+                    return true;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                    self.notebook_paste_cells();
+                    return true;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("z") => {
+                    self.notebook_undo(shift);
+                    return true;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("y") => {
+                    self.notebook_undo(true);
+                    return true;
+                }
+                Key::Character(c) if shift && c.eq_ignore_ascii_case("r") => {
+                    self.notebook_restart();
+                    return true;
+                }
+                Key::Character(c) if shift && c.eq_ignore_ascii_case("i") => {
+                    self.notebook_interrupt();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if alt {
+            match key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.notebook_move_cells(-1);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.notebook_move_cells(1);
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.notebook_run_and_insert_below();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        match key {
+            Key::Named(NamedKey::ArrowDown) => {
+                self.notebook_move_selection(1, shift);
+                true
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.notebook_move_selection(-1, shift);
+                true
+            }
+            Key::Named(NamedKey::Enter) if shift => {
+                let focus = self.preview.notebook.focus.unwrap_or(0).min(count - 1);
+                self.notebook_run(focus, true);
+                true
+            }
+            Key::Named(NamedKey::Enter) => {
+                let cell = self.preview.notebook.focus.unwrap_or(0).min(count - 1);
+                let len = notebook
+                    .cells
+                    .get(cell)
+                    .map(|c| c.source.len())
+                    .unwrap_or(0);
+                self.notebook_start_edit(cell, len, false);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.preview.notebook.selected.len() > 1 {
+                    let focus = self.preview.notebook.focus;
+                    self.notebook_set_focus(focus);
+                } else if self.preview.notebook.focus.is_some() {
+                    self.notebook_set_focus(None);
+                }
+                self.preview.notebook.pending_cell_key = None;
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                self.notebook_delete_selected();
+                true
+            }
+            Key::Character(c) if !shift => {
+                match c.as_ref() {
+                    "j" => self.notebook_move_selection(1, false),
+                    "k" => self.notebook_move_selection(-1, false),
+                    "a" => {
+                        let at = self
+                            .preview
+                            .notebook
+                            .selected
+                            .first()
+                            .copied()
+                            .or(self.preview.notebook.focus)
+                            .unwrap_or(0);
+                        self.notebook_insert_cell(at, false);
+                    }
+                    "b" => {
+                        let at = self
+                            .preview
+                            .notebook
+                            .selected
+                            .iter()
+                            .copied()
+                            .max()
+                            .or(self.preview.notebook.focus)
+                            .map(|cell| cell + 1)
+                            .unwrap_or(count);
+                        self.notebook_insert_cell(at, false);
+                    }
+                    "d" => {
+                        self.preview.notebook.pending_cell_key =
+                            Some(('d', std::time::Instant::now()));
+                        self.request_redraw();
+                    }
+                    "m" => self.notebook_change_cell_kind(true),
+                    "y" => self.notebook_change_cell_kind(false),
+                    "l" => self.notebook_toggle_line_numbers(false),
+                    "x" => self.notebook_copy_cells(true),
+                    "c" => self.notebook_copy_cells(false),
+                    "v" => self.notebook_paste_cells(),
+                    _ => self.request_redraw(),
+                }
+                true
+            }
+            Key::Character(c) if shift => {
+                if c.eq_ignore_ascii_case("l") {
+                    self.notebook_toggle_line_numbers(true);
+                } else if c.eq_ignore_ascii_case("j") {
+                    self.notebook_move_selection(1, true);
+                } else if c.eq_ignore_ascii_case("k") {
+                    self.notebook_move_selection(-1, true);
+                } else if c.eq_ignore_ascii_case("m") {
+                    self.notebook_change_cell_kind(true);
+                } else if c.eq_ignore_ascii_case("y") {
+                    self.notebook_change_cell_kind(false);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 处理笔记本视图（只看笔记本时）的按键，包括工具栏列表、单元格编辑、运行和滚动。
@@ -2115,77 +2850,11 @@ impl App {
             return true;
         }
 
-        // 不在编辑时：撤销、删除选中的单元格、运行、进入编辑或滚动。
-        let focus = self.preview.notebook.focus;
-        if cmd {
-            match key {
-                Key::Character(c) if c.eq_ignore_ascii_case("z") => {
-                    self.notebook_undo(shift);
-                    return true;
-                }
-                Key::Character(c) if c.eq_ignore_ascii_case("y") => {
-                    self.notebook_undo(true);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        match key {
-            Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
-                if let Some(cell) = focus {
-                    self.notebook_delete_cell(cell);
-                }
-                return true;
-            }
-            Key::Named(NamedKey::Enter) if shift || cmd => {
-                let cell = focus.or_else(|| {
-                    self.active_notebook().and_then(|notebook| {
-                        notebook.cells.iter().position(|cell| cell.kind.is_code())
-                    })
-                });
-                if let Some(cell) = cell {
-                    self.notebook_run(cell, shift);
-                }
-                return true;
-            }
-            Key::Named(NamedKey::Enter) => {
-                if let Some(cell) = focus {
-                    let len = self
-                        .active_notebook()
-                        .and_then(|notebook| notebook.cells.get(cell).map(|c| c.source.len()))
-                        .unwrap_or(0);
-                    self.notebook_start_edit(cell, len, false);
-                    self.request_redraw();
-                }
-                return true;
-            }
-            Key::Named(NamedKey::Escape) => {
-                if self.preview.notebook.focus.take().is_some() {
-                    self.request_redraw();
-                }
-                return true;
-            }
-            _ => {}
-        }
-
-        // 普通字符：先开始编辑有焦点的单元格。
-        if !cmd
-            && let Some(text) = event.text
-            && !text.chars().any(char::is_control)
-            && let Some(cell) = focus
-        {
-            let len = self
-                .active_notebook()
-                .and_then(|notebook| notebook.cells.get(cell).map(|c| c.source.len()))
-                .unwrap_or(0);
-            self.notebook_start_edit(cell, len, false);
-            let pairs = self.config.auto_pairs;
-            if let Some(edit) = self.preview.notebook.edit.as_mut() {
-                edit.insert_auto(text, pairs);
-            }
-            self.request_redraw();
+        // 处于命令模式：处理 J/K、A/B、dd、M/Y、L、剪贴板、Alt+方向键和运行快捷键。
+        if self.notebook_command_key(event, cmd) {
             return true;
         }
+        let shift = self.pointer.modifiers.shift_key();
 
         // 方向键和翻页滚动。
         let step = self.fonts.line_height * 2.0;

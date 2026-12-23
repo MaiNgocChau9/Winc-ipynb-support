@@ -290,6 +290,11 @@ impl App {
     /// 显示行，上下移动、滚动、行号都只经过保留的行。查询或选项改变时筛选结果随之更新；
     /// 关闭查找条或再次切换时恢复显示全部行。
     fn toggle_line_filter(&mut self) {
+        // 笔记本里这个按钮用来切换查找范围：全部 → 源码 → 渲染后的 Markdown → 输出。
+        if self.notebook_find_active() {
+            self.notebook_cycle_find_part();
+            return;
+        }
         // 差异两侧按改动对齐，只显示匹配的行没有意义；查找 Markdown 预览或在可编辑的预览中
         // 查找原文时，同样没有可筛选的行；表格中查找的是单元格，也没有可筛选的文本行。
         if self.diff_active()
@@ -297,7 +302,6 @@ impl App {
             || self.markdown_focused()
             || self.markdown_live()
             || self.table_find_active()
-            || self.notebook_find_active()
         {
             return;
         }

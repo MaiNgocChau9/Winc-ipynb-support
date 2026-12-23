@@ -286,13 +286,17 @@ fn draw_search_bar(
     }
     // 「只显示匹配的行」开关：开启时与三个选项开关一样铺强调色底色。差异标签里用不了（两侧
     // 按改动对齐），预览和表格上也用不了（没有「行」），置灰。
-    let on = app.bars.find.filter_lines;
+    let on = if app.notebook_find_active() {
+        !app.preview.notebook.find.part_filter().is_all()
+    } else {
+        app.bars.find.filter_lines
+    };
     let filter_usable = app.editor.active().is_none_or(|d| d.diff.is_none())
         && !app.combined_active()
         && !app.markdown_focused()
         && !app.markdown_live()
         && !app.table_find_active()
-        && !app.notebook_find_active();
+        || app.notebook_find_active();
     draw_toggle(
         frame,
         p,
