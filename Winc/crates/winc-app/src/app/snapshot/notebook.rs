@@ -450,117 +450,6 @@ fn notebook_command_mode_run_keys_on_markdown() {
 }
 
 #[test]
-fn notebook_drag_moves_cell_to_drop_target() {
-    use winit::event::MouseButton;
-
-    let dir = search_folder("notebook-drag-drop");
-    let path = dir.join("demo.ipynb");
-    std::fs::write(&path, notebook_json()).unwrap();
-    let mut app = app_with(&path, false);
-    app.wait_for_notebooks();
-    paint(&mut app);
-    let original = sources(&app);
-    assert_eq!(original.len(), 3);
-
-    let slots: Vec<(usize, (f32, f32), (f32, f32), f32)> = app
-        .preview
-        .notebook
-        .layout
-        .cells
-        .iter()
-        .map(|slot| {
-            (
-                slot.cell,
-                (
-                    slot.grip.x + slot.grip.w / 2.0,
-                    slot.grip.y + slot.grip.h / 2.0,
-                ),
-                (
-                    slot.card.x + slot.card.w / 2.0,
-                    slot.card.y + slot.card.h / 2.0,
-                ),
-                slot.card.y,
-            )
-        })
-        .collect();
-    assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 1, 2]);
-
-    // 抓住第 0 格把手，拖到第 2 格上半部：插入到第 2 格之前。
-    let grip = slots[0].1;
-    app.on_mouse_move(grip.0, grip.1);
-    app.on_mouse_down(MouseButton::Left);
-    assert!(matches!(
-        app.pointer.drag,
-        crate::app::Drag::NotebookMove { cell: 0, target: 0 }
-    ));
-    let target_y = slots[2].3 + 2.0;
-    app.on_mouse_move(slots[2].2.0, target_y);
-    assert_eq!(app.notebook_drag_target(), Some(2));
-    app.on_mouse_up(MouseButton::Left);
-    app.wait_for_notebooks();
-    assert_eq!(
-        sources(&app),
-        vec![
-            original[1].clone(),
-            original[0].clone(),
-            original[2].clone()
-        ]
-    );
-    assert_eq!(app.preview.notebook.focus, Some(1));
-    assert_eq!(app.preview.notebook.selected, vec![1]);
-    assert!(app.notebook_drag_target().is_none());
-
-    // 命令模式选中前两格，整体拖到最后一格下方：选区移动到末尾。
-    paint(&mut app);
-    assert!(command_char(&mut app, "k", false));
-    app.pointer.modifiers = winit::keyboard::ModifiersState::SHIFT;
-    assert!(command_named(
-        &mut app,
-        winit::keyboard::NamedKey::ArrowDown,
-        false
-    ));
-    app.pointer.modifiers = winit::keyboard::ModifiersState::empty();
-    assert_eq!(app.preview.notebook.selected, vec![0, 1]);
-    let slots: Vec<(usize, (f32, f32), f32)> = app
-        .preview
-        .notebook
-        .layout
-        .cells
-        .iter()
-        .map(|slot| {
-            (
-                slot.cell,
-                (
-                    slot.grip.x + slot.grip.w / 2.0,
-                    slot.grip.y + slot.grip.h / 2.0,
-                ),
-                slot.card.y + slot.card.h,
-            )
-        })
-        .collect();
-    let grip = slots[0].1;
-    app.on_mouse_move(grip.0, grip.1);
-    app.on_mouse_down(MouseButton::Left);
-    let bottom = slots.iter().map(|s| s.2).fold(0.0_f32, f32::max) + 30.0;
-    app.on_mouse_move(grip.0, bottom);
-    assert_eq!(app.notebook_drag_target(), Some(3));
-    app.on_mouse_up(MouseButton::Left);
-    app.wait_for_notebooks();
-    assert_eq!(
-        sources(&app),
-        vec![
-            original[2].clone(),
-            original[1].clone(),
-            original[0].clone()
-        ]
-    );
-    assert_eq!(app.preview.notebook.focus, Some(1));
-    assert_eq!(app.preview.notebook.selected, vec![1, 2]);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn notebook_edit_actions_transform_cell_and_commit_in_one_undo() {
     use crate::app::preview::notebook::edit::CellEdit;
     use winc_keymap::Action;
@@ -852,4 +741,143 @@ fn notebook_output_render_cache_reused_across_width_changes() {
         second[0].rendered.content,
         winc_notebook::Content::Html { .. }
     ));
+}
+
+#[test]
+fn notebook_scrollbar_can_be_dragged() {
+    use winit::event::MouseButton;
+
+    // 足够多的单元格让内容高于一屏，右侧才出现滚动条。
+    let cells: Vec<String> = (0..24)
+        .map(|i| {
+            let source: Vec<String> = (0..12)
+                .map(|line| format!("\"value_{i}_{line} = {line}\n\""))
+                .collect();
+            format!(
+                "{{\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {{}}, \"outputs\": [], \"source\": [{}]}}",
+                source.join(", ")
+            )
+        })
+        .collect();
+    let json = format!(
+        "{{\"cells\": [{}], \"metadata\": {{}}, \"nbformat\": 4, \"nbformat_minor\": 5}}",
+        cells.join(", ")
+    );
+
+    let dir = search_folder("notebook-scrollbar-drag");
+    let path = dir.join("long.ipynb");
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint_once(&mut app);
+
+    let (track, thumb) = app
+        .preview
+        .notebook
+        .layout
+        .scrollbar
+        .expect("长笔记本应显示滚动条");
+    let max = app.preview.notebook.layout.max_scroll;
+    assert!(max > 0.0);
+    let x = track.x + track.w / 2.0;
+    // 抓住滑块中点，向下拖到轨道中部。
+    let from = thumb.y + thumb.h / 2.0;
+    let to = track.y + track.h / 2.0;
+    app.on_mouse_move(x, from);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(x, to);
+    app.on_mouse_up(MouseButton::Left);
+    // 滑块中点落到轨道中部，滚动量约为一半。
+    let expected = max * ((to - thumb.h / 2.0 - track.y) / (track.h - thumb.h)) as f64;
+    assert!(
+        (app.preview.notebook.scroll - expected).abs() < 2.0,
+        "scroll={} expected={}",
+        app.preview.notebook.scroll,
+        expected
+    );
+
+    // 点轨道下部（滑块之外）直接跳到那里。
+    app.on_mouse_move(x, track.bottom() - 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(
+        app.preview.notebook.scroll > max * 0.9,
+        "clicking near the bottom should scroll near the end, got {}",
+        app.preview.notebook.scroll
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_clipped_output_scrolls_with_wheel_and_drag() {
+    use winit::event::MouseButton;
+
+    // 一条很长的 stdout 输出，超过紧凑高度限制，右侧出现内部滚动条。
+    let lines: Vec<String> = (0..240).map(|i| format!("line {i}\n")).collect();
+    let text = lines.join("");
+    let json = format!(
+        "{{\"cells\": [{{\"cell_type\": \"code\", \"execution_count\": 1, \"metadata\": {{}}, \"outputs\": [{{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": [\"{}\"]}}], \"source\": [\"print('x')\"]}}], \"metadata\": {{}}, \"nbformat\": 4, \"nbformat_minor\": 5}}",
+        text
+    );
+
+    let dir = search_folder("notebook-output-scroll");
+    let path = dir.join("output.ipynb");
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint_once(&mut app);
+
+    let bar = *app
+        .preview
+        .notebook
+        .layout
+        .output_scrolls
+        .first()
+        .expect("长输出应显示内部滚动条");
+    assert!(bar.max_scroll > 0.0);
+
+    // 滚轮落在输出正文上时滚输出，而不是整页。
+    let page_before = app.preview.notebook.scroll;
+    app.on_mouse_move(bar.body.x + bar.body.w / 2.0, bar.body.y + bar.body.h / 2.0);
+    app.scroll_notebook(0.0, -120.0);
+    let wheeled = app
+        .preview
+        .notebook
+        .output_scroll
+        .get(&bar.cell)
+        .copied()
+        .unwrap_or(0.0);
+    assert!(wheeled > 0.0);
+    assert_eq!(app.preview.notebook.scroll, page_before);
+
+    // 再画一帧更新几何，然后拖动输出滚动条到底部。
+    paint_once(&mut app);
+    let bar = *app
+        .preview
+        .notebook
+        .layout
+        .output_scrolls
+        .first()
+        .expect("滚动后仍有内部滚动条");
+    let x = bar.track.x + bar.track.w / 2.0;
+    app.on_mouse_move(x, bar.thumb.y + bar.thumb.h / 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(x, bar.track.bottom() - 1.0);
+    app.on_mouse_up(MouseButton::Left);
+    let dragged = app
+        .preview
+        .notebook
+        .output_scroll
+        .get(&bar.cell)
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        dragged > bar.max_scroll * 0.9,
+        "dragged={} max={}",
+        dragged,
+        bar.max_scroll
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

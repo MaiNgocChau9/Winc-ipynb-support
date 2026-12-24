@@ -104,6 +104,10 @@ pub struct Config {
     ///
     /// 写成 `"custom"` 或没写时，窗口按钮在 winc 的顶栏中绘制。只影响 macOS 以外的平台。
     pub ui_native_title_bar: Option<bool>,
+    /// 隐藏顶栏的最小化、最大化、关闭按钮（`ui.hideWindowControls`）。
+    ///
+    /// 只影响 winc 自己绘制的标题栏；没写时为否。
+    pub ui_hide_window_controls: Option<bool>,
     /// 是否播放界面的过渡动画（面板、弹出层、列表的变化）。
     ///
     /// 没写时跟随系统的「减弱动态效果」设置；系统没有该设置或未读取时为是。

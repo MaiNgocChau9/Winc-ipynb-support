@@ -43,6 +43,7 @@ use crate::app::preview::notebook::{
     NotebookCache, OutputKind, Prose,
 };
 use crate::icons::{self, Direction, Icon};
+use winc_layout::Scrollbar;
 
 /// 正文栏（执行按钮列加卡片）的最大宽度。
 const MAX_WIDTH: f32 = 940.0;
@@ -231,6 +232,8 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     app.preview.notebook.layout.picker = None;
     app.preview.notebook.layout.menu_anchor = None;
     app.preview.notebook.layout.tips.clear();
+    app.preview.notebook.layout.scrollbar = None;
+    app.preview.notebook.layout.output_scrolls.clear();
     let base = body_size(app);
     let rail_w = RAIL_W.min(area.w);
     let rail = Rect::new(area.right() - rail_w, area.y, rail_w, area.h);
@@ -304,6 +307,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
                 app.preview.notebook.cache = None;
                 if images_stale {
                     app.preview.notebook.images.clear();
+                    app.preview.notebook.output_scroll.clear();
                 }
                 None
             } else {
@@ -1038,8 +1042,19 @@ fn build_cache(
                     })
                     .collect();
                 if let Some(highlighted) = highlighted {
-                    for (i, tokens) in highlighted.into_iter().enumerate() {
+                    for (i, mut tokens) in highlighted.into_iter().enumerate() {
                         if let Some(line) = lines.get_mut(i) {
+                            // 词法分析给出的是字符序号；这里一次换算成字节偏移，
+                            // 绘制时可以直接用 `text_in` 按整行切片，不必每帧重新扫描。
+                            let mut offsets = Vec::with_capacity(line.text.len() + 1);
+                            offsets.extend(line.text.char_indices().map(|(at, _)| at));
+                            offsets.push(line.text.len());
+                            for token in &mut tokens {
+                                token.start =
+                                    offsets.get(token.start).copied().unwrap_or(line.text.len());
+                                token.end =
+                                    offsets.get(token.end).copied().unwrap_or(line.text.len());
+                            }
                             line.tokens = tokens;
                         }
                     }
@@ -1647,7 +1662,6 @@ fn draw_cache(
                 text: (text_x, text_y),
                 lines,
                 editable: !cell.collapsed,
-                grip: Rect::new(card_x + 2.0, y + 2.0, 12.0, 8.0),
             });
     }
     if cache.cells.is_empty() {
@@ -1721,28 +1735,6 @@ fn draw_cache(
             border_color,
             area,
         );
-        // 拖动排序把手：卡片左上角的六个小点。
-        let grip = Rect::new(card_x + 2.0, y + 2.0, 12.0, 8.0);
-        let grip_color = if cursor && grip.contains(mx, my) {
-            p.text_muted
-        } else {
-            p.text_dim
-        };
-        for row in 0..2 {
-            for col in 0..3 {
-                frame.rect_clipped(
-                    Rect::new(
-                        grip.x + 2.0 + col as f32 * 4.0,
-                        grip.y + 1.0 + row as f32 * 4.0,
-                        2.0,
-                        2.0,
-                    ),
-                    1.0,
-                    grip_color,
-                    area,
-                );
-            }
-        }
         let inner_left = card_x + CARD_PAD;
         let inner_w = (card_w - CARD_PAD * 2.0).max(1.0);
         // 内容裁剪到卡片内侧，圆角外的内容不画出来。
@@ -1967,8 +1959,13 @@ fn draw_cache(
                 let lw = frame.measure(mono, &label);
                 let show_ok = !is_running && !is_queued && count.is_some() && !cell.error;
                 let mark_w = if cell.error || show_ok { 10.0 } else { 0.0 };
-                let total = lw + if mark_w > 0.0 { 3.0 + mark_w } else { 0.0 };
-                let start = gutter_left + ((cache.gutter - total) / 2.0).max(2.0);
+                // `[n]` 单独居中在运行按钮正下方；状态标记紧跟其右侧。
+                // 只有整组放不下时才左移，避免标记画到卡片上。
+                let group_w = lw + if mark_w > 0.0 { 3.0 + mark_w } else { 0.0 };
+                let centered = gcx - lw / 2.0;
+                let start = centered
+                    .min(gutter_left + cache.gutter - group_w - 2.0)
+                    .max(gutter_left + 2.0);
                 let label_top = btn_rect.bottom() + 3.0;
                 let baseline = label_top + (lm.ascent + lm.descent) / 2.0 + 1.0;
                 let label_color = if is_running { p.accent } else { p.text_dim };
@@ -2140,7 +2137,23 @@ fn draw_cache(
                         let visible = (outputs_height - OUT_HEADER_H - OUT_PAD_Y).max(0.0);
                         let body_clip =
                             Rect::new(out_left, out_top, out_w, visible).intersect(card_clip);
-                        let mut oy = out_top;
+                        // 被裁剪的输出区可以内部滚动：总高度超过可见高度时保留偏移量。
+                        let full_h: f32 = outputs.iter().map(|out| out.height).sum::<f32>()
+                            + OUTPUT_GAP * outputs.len().saturating_sub(1) as f32;
+                        let max_out_scroll = if *outputs_clipped {
+                            (full_h - visible).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let out_scroll = app
+                            .preview
+                            .notebook
+                            .output_scroll
+                            .get(&ci)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .clamp(0.0, max_out_scroll);
+                        let mut oy = out_top - out_scroll;
                         for (oi, out) in outputs.iter().enumerate() {
                             if oy >= out_top + visible {
                                 break;
@@ -2153,21 +2166,31 @@ fn draw_cache(
                             }
                             oy += out.height + OUTPUT_GAP;
                         }
-                        if *outputs_clipped {
+                        if *outputs_clipped && max_out_scroll > 0.0 && visible > 0.0 {
                             let track_h = visible.max(1.0);
                             let x = card.right() - CARD_MARGIN - 5.0;
-                            frame.rect_clipped(
-                                Rect::new(x, out_top, 3.0, track_h),
-                                1.5,
-                                p.border.alpha(0.7),
-                                card_clip,
-                            );
-                            let thumb_h = (track_h * 0.45).clamp(14.0, track_h);
-                            frame.rect_clipped(
-                                Rect::new(x, out_top, 3.0, thumb_h),
-                                1.5,
-                                p.scrollbar,
-                                card_clip,
+                            let track = Rect::new(x, out_top, 3.0, track_h);
+                            frame.rect_clipped(track, 1.5, p.border.alpha(0.7), card_clip);
+                            let thumb_h = (track_h * (visible / full_h)).clamp(14.0, track_h);
+                            let t = (out_scroll / max_out_scroll).clamp(0.0, 1.0);
+                            let thumb =
+                                Rect::new(x, out_top + (track_h - thumb_h) * t, 3.0, thumb_h);
+                            let dragging = app.notebook_output_dragging(ci);
+                            let hovered = cursor && thumb.contains(mx, my);
+                            let color = if dragging || hovered {
+                                p.scrollbar_active
+                            } else {
+                                p.scrollbar
+                            };
+                            frame.rect_clipped(thumb, 1.5, color, card_clip);
+                            app.preview.notebook.layout.output_scrolls.push(
+                                crate::app::preview::notebook::OutputScrollBar {
+                                    cell: ci,
+                                    body: body_clip,
+                                    track,
+                                    thumb,
+                                    max_scroll: max_out_scroll,
+                                },
                             );
                         }
                     }
@@ -2218,22 +2241,7 @@ fn draw_cache(
             app.note_blink_rect(blink_rect);
         }
     }
-    // 拖动排序时的插入指示线：画在目标位置相邻两格之间。
-    if let Some(target) = app.notebook_drag_target() {
-        let line_y = if let Some(cell) = cache.cells.get(target) {
-            Some(area.y + cell.top - scroll - CELL_GAP / 2.0)
-        } else {
-            cache
-                .cells
-                .last()
-                .map(|cell| area.y + cell.top + cell.height - scroll + CELL_GAP / 2.0)
-        };
-        if let Some(line_y) = line_y {
-            let line = Rect::new(card_x, line_y.round() - 1.5, card_w, 3.0);
-            frame.rect_clipped(line, 1.5, p.accent, area);
-        }
-    }
-    // 右侧的细滚动条：内容高于一屏时显示滑块。
+    // 右侧的细滚动条：内容高于一屏时显示滑块，并记下轨道和滑块区域供拖动命中测试。
     if cache.height > area.h {
         let track = Rect::new(
             area.right() - 10.0,
@@ -2241,7 +2249,7 @@ fn draw_cache(
             6.0,
             (area.h - 12.0).max(8.0),
         );
-        let thumb = (track.h * (area.h / cache.height))
+        let thumb_h = (track.h * (area.h / cache.height))
             .clamp(28.0, track.h)
             .min(track.h);
         let max_scroll = cache.height - area.h;
@@ -2250,13 +2258,15 @@ fn draw_cache(
         } else {
             0.0
         };
-        let y = track.y + (track.h - thumb) * t;
-        frame.rect_clipped(
-            Rect::new(track.x, y, track.w, thumb),
-            3.0,
-            p.scrollbar,
-            area,
-        );
+        let y = track.y + (track.h - thumb_h) * t;
+        let thumb = Rect::new(track.x, y, track.w, thumb_h);
+        app.preview.notebook.layout.scrollbar = Some((track, thumb));
+        let color = if app.scrollbar_active(Scrollbar::Notebook) {
+            p.scrollbar_active
+        } else {
+            p.scrollbar
+        };
+        frame.rect_clipped(thumb, 3.0, color, area);
     }
     app.preview.notebook.edit = editing;
 }
@@ -2298,6 +2308,8 @@ fn draw_code_lines(
         return;
     }
     let first = ((lines_clip.y - text_top) / line_h).floor().max(0.0) as usize;
+    use std::fmt::Write as _;
+    let mut number = String::new();
     for (i, line) in lines.iter().enumerate().skip(first) {
         let line_top = text_top + i as f32 * line_h;
         if line_top > lines_clip.bottom() {
@@ -2308,9 +2320,10 @@ fn draw_code_lines(
         }
         let baseline = line_top + (line_h - (m.ascent + m.descent)) / 2.0 + m.ascent;
         if show_numbers {
-            let number = format!("{:>digits$}", i + 1);
-            // 行号右对齐到行号栏的右边缘。
-            let nw = frame.measure(font, &number);
+            number.clear();
+            let _ = write!(number, "{:>digits$}", i + 1);
+            // 等宽字体的每个数字宽度相同，行号右对齐到行号栏的右边缘。
+            let nw = number.chars().count() as f32 * cw;
             frame.text(
                 font,
                 (text_left + digits as f32 * cw - nw, baseline),
@@ -2341,41 +2354,45 @@ fn draw_tokens(
         frame.text(font, (x, baseline), text, p.syntax_text, clip);
         return;
     }
-    let total = text.chars().count();
+    // `token.start`/`token.end` 已在排版时换算成整行的字节偏移。
+    // 用 `text_in` 按整行切片，同一行的多个着色段共用一次文字排版结果。
     let mut at = 0usize;
     let mut cx = x;
     for token in &line.tokens {
-        let end = token.end.min(total);
+        let end = token.end.min(text.len());
         if end <= at {
             continue;
         }
         let start = token.start.min(end).max(at);
         if start > at {
-            let segment = slice_chars(text, at, start);
-            cx = frame.text(font, (cx, baseline), segment, p.syntax_text, clip);
+            cx = frame.text_in(font, (cx, baseline), text, at..start, p.syntax_text, clip);
             if cx > clip.right() {
                 return;
             }
         }
-        let segment = slice_chars(text, start, end);
-        cx = frame.text(font, (cx, baseline), segment, p.token(token.kind), clip);
+        cx = frame.text_in(
+            font,
+            (cx, baseline),
+            text,
+            start..end,
+            p.token(token.kind),
+            clip,
+        );
         if cx > clip.right() {
             return;
         }
         at = end;
     }
-    if at < total {
-        let segment = slice_chars(text, at, total);
-        frame.text(font, (cx, baseline), segment, p.syntax_text, clip);
+    if at < text.len() {
+        frame.text_in(
+            font,
+            (cx, baseline),
+            text,
+            at..text.len(),
+            p.syntax_text,
+            clip,
+        );
     }
-}
-
-/// 按字符序号截取 `s` 的 `[from, to)` 部分。
-fn slice_chars(s: &str, from: usize, to: usize) -> &str {
-    let byte = |index: usize| s.char_indices().nth(index).map_or(s.len(), |(at, _)| at);
-    let start = byte(from);
-    let end = byte(to.max(from));
-    if start <= end { &s[start..end] } else { "" }
 }
 
 /// 绘制一条输出：正文按种类绘制，被截断时末尾画一行说明。

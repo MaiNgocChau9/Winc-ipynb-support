@@ -1,10 +1,14 @@
 # Plan — Notebook `.ipynb` editing parity (LIVE TRACKER)
 
-Cập nhật cuối: 2026-12-23 (sau phiên hoàn tất P1 + P2/Phase 3 — xem Progress log cuối).
+Cập nhật cuối: 2026-12-24 — **chốt phạm vi**: P1 + P2 (Phase 3) đã xong. **Dừng phát triển tính năng**
+(không làm P3: completion/hover/format/diagnostics, snippets, live Markdown preview, outline,
+variable explorer, diff, run by line). Từ giờ chỉ **sửa lỗi, tối ưu hiệu năng và trải nghiệm
+người dùng** — xem Phase 4 (Ổn định) và "Hướng dẫn cho phiên sau".
 
 Tài liệu thiết kế chi tiết + đối chiếu VS Code/Zed:
 [docs/notebook-editing-plan.md](docs/notebook-editing-plan.md). Đọc tài liệu đó trước
-khi làm tiếp. File này là nơi theo dõi tiến độ để **bất kỳ agent nào** cũng tiếp tục được.
+khi làm tiếp. **Nhật ký lỗi đã sửa (triệu chứng → nguyên nhân → cách sửa, đọc trước khi sửa
+để không tái phạm): [docs/notebook-bugfix-log.md](docs/notebook-bugfix-log.md).** File này là nơi theo dõi tiến độ để **bất kỳ agent nào** cũng tiếp tục được.
 
 Quy tắc: chỉ tick `[x]` khi code đã xong **và** test/kiểm tra ghi kèm đã qua. Ghi ngắn
 vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùng yêu cầu.
@@ -64,7 +68,13 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 4. `plan.md` — file theo dõi này.
 
 ### Còn lại / lưu ý cho phiên sau
-- P0 + P1 (2.1–2.7) + P2 (3.1–3.7) đã xong và tick; bước tiếp theo (tuỳ chọn) là Phase 4 (P3: completion/hover/format/diagnostics, snippets, live Markdown preview, outline, variable explorer, diff, run by line) — xem checklist.
+- **Phạm vi đã chốt (2026-12-24): KHÔNG phát triển tính năng nữa.** Không làm P3 (completion,
+  hover, format, diagnostics, snippets, live Markdown preview + confirm, outline, variable
+  explorer, diff, run by line, …). Mọi việc tiếp theo thuộc Phase 4 — Ổn định: sửa lỗi, tối ưu
+  hiệu năng, trau chuốt trải nghiệm người dùng (cảm giác dùng) trên các tính năng cơ bản đã có.
+  Không thêm action/lệnh/API mới trừ khi bắt buộc để sửa một lỗi cụ thể.
+- Working tree chưa commit/push.
+- Sau Phase 3 (P2) chưa build lại release và chưa đo FPS lại — nằm trong Phase 4.2.
 - P1 verified: 33/33 test notebook pass, build sạch, GUI multi-cursor/find-replace/undo/change case/expand-shrink/block comment Markdown; RAM ~55–59 MB.
 - `TransposeLetters` trong preset `vscode` chỉ bind trên macOS (`ctrl+t`), không bind trên Windows/Linux; đã test unit (kể cả line end/line start/multibyte/undo), GUI không có phím mặc định.
 - `Tab`/IDE: preset đang dùng trong config máy test là `vscode` (Ctrl+/ comment,
@@ -106,6 +116,8 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 2. Giữ `Shift+Enter` hiện tại (chạy + sang cell kế tiếp hiện có).
 3. Không thêm phím chèn dòng trong cell (Ctrl+Enter/Shift+Enter đang chạy cell).
 4. Toggle comment Markdown dùng `<!-- -->`.
+5. **(2026-12-24, người dùng chốt)** Dừng phát triển tính năng; chỉ sửa lỗi, tối ưu hiệu năng và
+   trải nghiệm người dùng. Không triển khai Phase 4 cũ (P3). Không thêm tính năng mới.
 
 ## CHECKLIST
 
@@ -275,23 +287,58 @@ vào `Progress log` mỗi khi dừng. Không commit/push trừ khi người dùn
 - [x] 3.4 Phím chạy: Ctrl+Enter chạy, Shift+Enter (quyết định UI), Alt+Enter chạy + chèn cell dưới
       giữ focus, phím Run All, restart/interrupt.
 - [x] 3.5 Mở rộng find sang Markdown đã render + output text, bộ lọc phần như VS Code.
-- [x] 3.6 Kéo thả di chuyển cell; sort/remove duplicate lines; trim trailing whitespace;
+- [x] 3.6 ~~Kéo thả di chuyển cell~~ (đã bỏ 2026-12-24 theo yêu cầu người dùng — gỡ grip 6 chấm,
+      `Drag::NotebookMove`, test kéo thả; dùng Alt+↑/↓ hoặc copy/cut/paste cell để đổi thứ tự);
+      sort/remove duplicate lines; trim trailing whitespace;
       jump to bracket; column select.
 - [x] 3.7 Kiểm chứng P2.
 
-### Phase 4 — P3: nâng cao (tuỳ chọn)
+### Phase 4 — Ổn định: sửa lỗi + hiệu năng + trải nghiệm người dùng (KHÔNG thêm tính năng)
 
-- [ ] 4.1 Completion/hover/format/diagnostics cho cell.
-- [ ] 4.2 Snippets; live Markdown preview + confirm; outline; variable explorer; diff; run by line.
-- [ ] 4.3 Hồi quy toàn bộ + báo cáo RAM.
+Quy tắc: không thêm tính năng/action/lệnh/API mới. Mỗi thay đổi phải nhắm vào một lỗi, một
+điểm nghẽn hiệu năng hoặc một điểm khó chịu khi dùng (cảm giác gõ/cuộn/phản hồi/bố cục).
+Mục cũ (P3: completion/hover/format/diagnostics, snippets, live preview, outline, variable
+explorer, diff, run by line) **đã bỏ** — không làm.
 
-## Hướng dẫn chi tiết cho agent tiếp theo (Phase 3 — P2 đã xong; Phase 4 tuỳ chọn)
+- [ ] 4.1 **Rà soát và sửa lỗi** các luồng cơ bản đã có: gõ tiếng Việt/IME, tổ hợp phím theo
+      preset (`vscode`/`idea`), clipboard/copy-cut-paste, undo/redo, multi-cursor,
+      find/replace + bộ lọc phần, command mode (chọn/di chuyển/chèn/xoá/đổi loại cell,
+      kéo thả), Ctrl+Enter/Shift+Enter, lưu & mở file, file CRLF, notebook lớn, JSON lỗi/ít
+      gặp. Ghi lại lỗi tìm được + test hồi quy cho từng lỗi sửa.
+- [ ] 4.2 **Hiệu năng**: build release, đo bằng `WINC_FRAME_LOG=1` trên notebook thật (cuộn, gõ,
+      mở find, animation sidebar/terminal, full-width); giữ `draw_p95` dưới 16.67 ms/frame,
+      `slow_frames` thấp, RAM ổn định; theo đúng "Ghi chú chống hồi quy" bên dưới (không rebuild
+      cache toàn bộ mỗi frame, không decode lại ảnh, giữ `outputs` cache).
+- [ ] 4.3 **Trải nghiệm người dùng (cảm giác dùng)**: độ trễ gõ/caret, cuộn mượt, highlight/
+      selection/caret rõ ở theme sáng + tối, phản hồi trạng thái (đã lưu, cell đang chạy, thông
+      báo), bố cục không giật/nhảy khi mở-đóng find bar/sidebar, touch/scroll wheel mượt.
+      Không đổi hành vi/phím đã chốt nếu không có lý do rõ ràng.
+- [ ] 4.4 **Hồi quy + báo cáo**: `cargo test --locked -p winc-app --lib notebook` (hiện 42/42)
+      và toàn bộ `cargo test --locked -p winc-app --lib` (hiện 448 pass, 0 fail, 6 ignored);
+      build debug + release sạch cảnh báo; `cargo fmt --all`; GUI smoke các luồng ở 4.1; báo cáo
+      RAM + FPS trước/sau thay đổi.
+
+## Hướng dẫn cho phiên sau (Phase 4 — ổn định, KHÔNG thêm tính năng)
+
+1. **Không phát triển tính năng.** Mọi yêu cầu "thêm X" mới trả lời là ngoài phạm vi (đã chốt
+   2026-12-24); chỉ sửa lỗi / tối ưu hiệu năng / cải thiện cảm giác dùng.
+2. Việc đầu tiên: build release và đo lại FPS + RAM sau Phase 3 (chưa làm):
+   `taskkill //F //IM winc.exe` → build `bash /d/Linux/WinC/build.sh` (debug) hoặc
+   `cargo build --release --locked -p winc`, chạy với `WINC_FRAME_LOG=1` trên
+   `D:\Aurora\CS\CSI-17\Buoi_9\SPCK-CSI-19\notebooks\train_minimal.ipynb` và notebook thật
+   (ASL_Model nếu có), thử: cuộn, gõ liên tục, Ctrl+F, Ctrl+B, full-width, kéo thả cell.
+3. Khi dùng GUI: dùng `D:\Linux\WinC\focus.ps1` và `shot.ps1`/`ui.ps1` như ghi chú môi trường;
+   không lưu file mẫu, trả config về như cũ, tắt `winc.exe` sau khi test.
+4. Mỗi lần sửa: thêm test nếu là lỗi logic, chạy test notebook + toàn bộ `--lib`, build sạch
+   cảnh báo, tick checklist tương ứng và ghi Progress log ngay.
+5. Khi đo hiệu năng, so bản debug với bản trước và dùng **release** để kết luận (debug chậm
+   hơn do winc-app opt-level 0). Ghi lại số liệu trước/sau vào Progress log.
 
 Ghi chú lịch sử (Phase 3 — P2 đã hoàn tất; xem checklist 3.1–3.7 và Progress log cuối):
 P0 + P1 trước đó đã xong; P2 bổ sung command mode (chọn cell, J/K/↑/↓, Shift, Enter/Esc,
 A/B/dd/M/Y/L), Alt+↑/↓ di chuyển, copy/cut/paste cell, phím chạy, find mở rộng sang Markdown
-render + output text, kéo thả cell, sort/trim/jump bracket/column select. Phase 4 (P3) là
-tuỳ chọn, chưa làm.
+render + output text, kéo thả cell, sort/trim/jump bracket/column select. Phần P3 cũ đã bị
+hủy theo quyết định 2026-12-24, thay bằng Phase 4 — ổn định.
 
 Ghi chú lịch sử P1 (đã hoàn tất, giữ để tham khảo):
 
@@ -521,3 +568,52 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
   Ctrl+F `import` 1/12, nút lọc đổi trạng thái active và hiển thị "No results" ở phần không có
   match rồi quay lại All 1/12. Đã tắt `winc.exe`; chưa build release/đo FPS lại phiên này.
   Đã tick 3.1–3.7. Working tree chưa commit/push.
+- 2026-12-24: Người dùng chốt phạm vi — **dừng phát triển tính năng**, không làm P3; chỉ sửa
+  lỗi, tối ưu hiệu năng và trải nghiệm người dùng. Đã viết lại Phase 4 thành "Ổn định" (4.1 bug
+  bash, 4.2 hiệu năng/FPS/RAM, 4.3 cảm giác dùng, 4.4 hồi quy + báo cáo) và thay phần hướng dẫn
+  phiên sau; thêm quyết định #5. Chưa sửa code trong phiên này. Việc kế tiếp: 4.1/4.2 — build
+  release, đo lại FPS + RAM sau Phase 3, rà lỗi các luồng cơ bản.
+- 2026-12-24 (bỏ kéo thả cell bằng grip): người dùng yêu cầu bỏ tính năng 6 chấm kéo thả
+  (vô dụng). Gỡ grip khỏi `CellSlot`/vẽ, bỏ nhánh bắt click grip, `notebook_move_cells_to`,
+  `notebook_drop_target_at`, `notebook_drag_move`, `notebook_finish_move`, `notebook_drag_target`,
+  biến thể `Drag::NotebookMove` (app.rs, mouse/drag.rs, mouse.rs), đường chèn khi kéo, test
+  `notebook_drag_moves_cell_to_drop_target`. `cargo fmt --all`; `cargo test --locked -p winc-app
+  --lib notebook` → **42/42 pass**; `cargo build --locked -p winc` thành công, không cảnh báo.
+  Cập nhật `docs/notebook-bugfix-log.md` (NB-007 = đã loại bỏ). Lưu ý: đo release tạm thời
+  trước đó (ASL_Model, fullWidth=true, 24× Ctrl+B) cho p50 ~15.6ms, p95 ~18ms, 28–35/122
+  slow frame — vượt ngân sách 16.67ms; cần đo và tối ưu tiếp ở 4.2 sau khi bỏ grip.
+- 2026-12-24 (NB-009 — nhãn `[n]`): căn giữa riêng `[n]` dưới tâm nút Run trong
+  `view/preview/notebook.rs`, dấu ✓ vẽ bên phải thay vì căn giữa cả cụm. Kiểm chứng GUI
+  bằng notebook tạm (`[2]` thẳng dưới nút Run); test notebook 43/43 pass; rebuild debug
+  bằng `build.sh`.
+- 2026-12-24 (NB-008 — kernel cwd): sửa lỗi cell `Path("../data/...")` báo sai đường dẫn.
+  `kernel_working_dir` giờ trả thư mục chứa notebook (`notebook_dir.or(root)`), giống
+  Jupyter/Zed; logic tìm gốc project cũ tách sang `project_root` chỉ dùng khi tạo `.venv`.
+  Thêm test `kernel_working_dir_is_notebook_folder`; `cargo test --locked -p winc-app --lib
+  notebook` → **43/43 pass**; `cargo build --locked -p winc` thành công; GUI (project tạm có
+  `.git` ở gốc, notebook trong `notebooks/`): `CWD: ...\notebooks`, `Path("../data/a.csv")`
+  → `True`. Đã dọn file tạm, tắt winc.exe.
+- 2026-12-24: Tạo `docs/notebook-bugfix-log.md` — nhật ký lỗi đã sửa (NB-001…NB-007) kèm triệu
+  chứng, nguyên nhân gốc, cách sửa, file/hàm, test canh gác, hành vi có chủ đích (đừng nhầm là
+  lỗi), sửa kỳ vọng test, mục đang mở và mẫu ghi lỗi mới. Đã link ở đầu `plan.md`.
+- 2026-12-24 (NB-010/NB-011 — scrollbar + cuộn mượt): thanh cuộn phải của notebook
+  trước chỉ vẽ, không nhận chuột. Thêm `Scrollbar::Notebook`, lưu `(track, thumb)` vào
+  `NotebookLayout.scrollbar`, hit-test trong `scrollbar_at`, xử lý kéo/click track trong
+  `drag.rs`; test `notebook_scrollbar_can_be_dragged` (notebook 44/44). Tối ưu vẽ code:
+  token đổi sang byte offset một lần khi build cache, `draw_tokens` dùng `text_in` trên
+  cả dòng, bỏ `slice_chars` O(n²), số dòng dùng bộ đệm + `cw` thay `format!`/`measure`.
+  Debug scroll `ASL_Model` 20 notch: `draw_p50_ms` 27.08 → 11.27. GUI xác nhận kéo thumb
+  cuộn đúng. `cargo test --locked -p winc-app --lib` → 449 passed, 0 failed, 6 ignored.
+- 2026-12-24 (NB-010 bổ sung + setting ẩn nút cửa sổ): thanh cuộn output bị cắt trong
+  cell giờ cuộn được bằng con lăn (hover trong thân output) và kéo/click thumb; thêm
+  `OutputScrollBar` + `Scrollbar::NotebookOutput`, thumb đổi màu khi hover/kéo; thanh cuộn
+  chính cũng đổi màu khi hover/kéo. Thêm setting `Hide Window Buttons`
+  (`ui.hideWindowControls`, trang Appearance, chỉ ẩn 3 nút min/max/close của title bar
+  tự vẽ) trong winc-config, winc-layout settings, switches, title_bar và i18n en-US/zh-CN.
+  Test notebook **45/45 pass**; GUI: bật setting thì 3 nút biến mất, tắt lại bình thường
+  (đã xóa key khỏi config sau khi thử).
+- 2026-12-24: build release cuối (`cargo build --release --locked -p winc`) thành công (9m52s);
+  debug `D:\Linux\WinC	arget\debug\winc.exe` và release `Winc	argetelease\winc.exe`
+  đều đã gồm NB-007…NB-011, cuộn output và setting ẩn nút cửa sổ. Full test
+  `cargo test --locked -p winc-app --lib` → 450 passed, 0 failed, 6 ignored. Đã tắt winc,
+  khôi phục config và dọn ảnh/log tạm.

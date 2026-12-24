@@ -308,6 +308,8 @@ pub enum Setting {
     Zoom,
     /// 用系统的标题栏和边框，而不是由应用在顶栏中绘制窗口按钮（macOS 以外的平台）。
     SystemTitleBar,
+    /// 隐藏顶栏的最小化、最大化、关闭按钮（`ui.hideWindowControls`）。
+    HideWindowControls,
     /// 保存时删除行尾空白（`files.trimTrailingWhitespace`）。
     TrimTrailingWhitespace,
     /// 保存时在文件末尾补换行（`files.insertFinalNewline`）。

@@ -156,10 +156,6 @@ impl App {
         if button == MouseButton::Left && matches!(self.pointer.drag, Drag::MarkdownText) {
             self.offer_selection_toolbar();
         }
-        // 拖动单元格排序：左键松开时放到目标位置，其他按键取消。
-        if matches!(self.pointer.drag, Drag::NotebookMove { .. }) && button == MouseButton::Left {
-            self.notebook_finish_move();
-        }
         // 拖动文字时放下的位置按拖动状态计算，在结束拖动之前取得；文档在拖动期间改变时不放下。
         self.end_stale_text_drag();
         let (text_drag, dropped) = (self.pointer.drag, self.text_drop());

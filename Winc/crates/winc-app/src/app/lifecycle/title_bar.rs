@@ -111,7 +111,9 @@ impl App {
         let group = |controls: &[WindowControl], x: f32| {
             Rect::new(x, top, controls_width(controls.len()), BUTTON)
         };
-        let shown = self.window.controls && !self.window.fullscreen;
+        let shown = self.window.controls
+            && !self.window.fullscreen
+            && self.config.ui_hide_window_controls != Some(true);
         let buttons = &self.window.buttons;
         let right = (shown && !buttons.right.is_empty()).then(|| {
             let x = window.right() - ISLAND_MARGIN - 6.0 - controls_width(buttons.right.len());
@@ -139,7 +141,11 @@ impl App {
     /// 只取决于本窗口的状态，`Layout::compute` 据此让出侧栏开关和标签的位置。
     pub(in crate::app) fn left_controls_end(&self) -> f32 {
         let left = &self.window.buttons.left;
-        if !self.window.controls || self.window.fullscreen || left.is_empty() {
+        if !self.window.controls
+            || self.window.fullscreen
+            || self.config.ui_hide_window_controls == Some(true)
+            || left.is_empty()
+        {
             return 0.0;
         }
         ISLAND_MARGIN + 6.0 + controls_width(left.len())

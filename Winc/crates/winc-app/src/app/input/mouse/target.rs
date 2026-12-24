@@ -1027,6 +1027,33 @@ impl App {
             return Some((Scrollbar::Terminal, grab(y, thumb.y, thumb.h)));
         }
 
+        // 笔记本预览的滚动条：先判断卡片里被裁剪输出的内部滚动条，再判断右侧总滚动条。
+        if self.notebook_at(x, y) {
+            if let Some(bar) = self
+                .preview
+                .notebook
+                .layout
+                .output_scrolls
+                .iter()
+                .find(|bar| {
+                    x >= bar.track.x - 4.0
+                        && x <= bar.track.right() + 4.0
+                        && y >= bar.track.y
+                        && y <= bar.track.bottom()
+                })
+            {
+                return Some((Scrollbar::NotebookOutput, grab(y, bar.thumb.y, bar.thumb.h)));
+            }
+            if let Some((track, thumb)) = self.preview.notebook.layout.scrollbar
+                && x >= track.x - 4.0
+                && x <= track.right()
+                && y >= track.y
+                && y <= track.bottom()
+            {
+                return Some((Scrollbar::Notebook, grab(y, thumb.y, thumb.h)));
+            }
+        }
+
         // 预览先于编辑区判断，因为仅预览时两者重叠。
         let preview = self.preview.markdown.area;
         // 标题列表覆盖在预览之上，先于预览判断；图钉按钮所在的位置不属于滚动条。

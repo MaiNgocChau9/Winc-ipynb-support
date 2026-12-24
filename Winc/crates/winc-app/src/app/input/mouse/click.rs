@@ -957,8 +957,23 @@ impl App {
     /// 无需等待鼠标移动。
     pub(super) fn grab_scrollbar(&mut self, bar: Scrollbar, grab: f32) {
         self.settle_glides();
-        self.pointer.drag = Drag::Scrollbar { bar, grab };
         let (x, y) = self.pointer.mouse;
+        if bar == Scrollbar::NotebookOutput {
+            self.preview.notebook.output_drag_cell = self
+                .preview
+                .notebook
+                .layout
+                .output_scrolls
+                .iter()
+                .find(|bar| {
+                    x >= bar.track.x - 4.0
+                        && x <= bar.track.right() + 4.0
+                        && y >= bar.track.y
+                        && y <= bar.track.bottom()
+                })
+                .map(|bar| bar.cell);
+        }
+        self.pointer.drag = Drag::Scrollbar { bar, grab };
         self.on_mouse_move(x, y);
     }
 

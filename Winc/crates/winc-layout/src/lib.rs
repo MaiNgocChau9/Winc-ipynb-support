@@ -607,6 +607,10 @@ pub enum Scrollbar {
     Pdf,
     /// PDF 预览缩略图栏的竖直滚动条。
     PdfStrip,
+    /// 笔记本预览的竖直滚动条。
+    Notebook,
+    /// 笔记本单个裁剪输出的竖直滚动条。
+    NotebookOutput,
     /// Markdown 预览左侧展开的标题列表的竖直滚动条。
     MarkdownToc,
     /// 表格预览的竖直滚动条。

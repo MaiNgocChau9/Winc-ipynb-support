@@ -41,8 +41,15 @@ pub(crate) mod kernel;
 /// 后台解析好的笔记本：文档、解析依据的文档版本号、解析结果。
 type Done = (DocumentId, u64, Result<Notebook, String>);
 
-/// 内核的工作目录：工作区根目录，或从笔记本目录向上找到的项目根目录，否则是笔记本目录。
+/// 内核的工作目录：笔记本所在目录（与 Jupyter/Zed 一致，相对路径按笔记本所在目录解析），
+/// 只打开了未知路径时才退回工作区根目录。
 fn kernel_working_dir(root: Option<PathBuf>, notebook_dir: Option<PathBuf>) -> Option<PathBuf> {
+    notebook_dir.or(root)
+}
+
+/// 项目的根目录：工作区根目录，或从笔记本目录向上找到的项目根目录，否则是笔记本目录。
+/// 用于创建 `.venv`，不用于内核运行目录。
+fn project_root(root: Option<PathBuf>, notebook_dir: Option<PathBuf>) -> Option<PathBuf> {
     if let (Some(root), Some(dir)) = (&root, &notebook_dir)
         && dir.starts_with(root)
     {
@@ -179,6 +186,10 @@ pub(crate) struct NotebookLayout {
     pub(crate) content: Rect,
     /// 最大的竖直滚动距离（逻辑像素）。
     pub(crate) max_scroll: f64,
+    /// 右侧细滚动条的轨道和滑块区域；内容不需要滚动时为 `None`。
+    pub(crate) scrollbar: Option<(Rect, Rect)>,
+    /// 当前画面里被裁剪的输出区滚动条（正文区、轨道、滑块与最大滚动量）。
+    pub(crate) output_scrolls: Vec<OutputScrollBar>,
     /// 顶部工具栏中的按钮区域。
     pub(crate) buttons: Vec<(Rect, NotebookButton)>,
     /// 各单元格可点击的区域，按绘制顺序。
@@ -196,6 +207,20 @@ pub(crate) struct NotebookLayout {
     /// 代码（等宽）文字的字宽和行高，点击时按它算行列。
     pub(crate) cell_width: f32,
     pub(crate) line_height: f32,
+}
+
+/// 被裁剪的输出区（紧凑高度）的滚动条几何。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputScrollBar {
+    pub(crate) cell: usize,
+    /// 输出正文的可见区域，滚轮在这里时滚动该输出。
+    pub(crate) body: Rect,
+    /// 滚动条轨道（绘制与命中用）。
+    pub(crate) track: Rect,
+    /// 滑块当前区域。
+    pub(crate) thumb: Rect,
+    /// 最大滚动量（逻辑像素）。
+    pub(crate) max_scroll: f32,
 }
 
 /// 顶部/右侧/状态栏和单元格上的按钮。
@@ -248,8 +273,6 @@ pub(crate) struct CellSlot {
     pub(crate) lines: usize,
     /// 是否是可以编辑源码的单元格（代码、Markdown、原始文本）。
     pub(crate) editable: bool,
-    /// 拖动排序用的把手区域。
-    pub(crate) grip: Rect,
 }
 
 /// 当前窗格的笔记本预览状态：滚动位置、输入几何、排版缓存和图片缓存。
@@ -291,6 +314,10 @@ pub(crate) struct NotebookPreview {
     pub(crate) outputs_collapsed: std::collections::HashSet<usize>,
     /// 输出显示为完整内容（不做紧凑高度限制）的单元格。
     pub(crate) outputs_expanded: std::collections::HashSet<usize>,
+    /// 每个裁剪输出区当前的滚动位置（逻辑像素）。
+    pub(crate) output_scroll: HashMap<usize, f32>,
+    /// 正在拖动哪个单元格的输出滚动条；没有拖动时为 `None`。
+    pub(crate) output_drag_cell: Option<usize>,
     /// 打开的单元格输出菜单。
     pub(crate) output_menu: Option<usize>,
     /// 点击后暂时不显示工具提示，直到鼠标再次移动。
@@ -320,6 +347,8 @@ impl Default for NotebookPreview {
             live_version: 0,
             outputs_collapsed: std::collections::HashSet::new(),
             outputs_expanded: std::collections::HashSet::new(),
+            output_scroll: HashMap::new(),
+            output_drag_cell: None,
             output_menu: None,
             tip_hidden: false,
             find: NotebookFind::default(),
@@ -726,7 +755,7 @@ impl App {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         let root = self.editor.root().map(Path::to_path_buf);
-        let Some(base_dir) = kernel_working_dir(root, notebook_dir) else {
+        let Some(base_dir) = project_root(root, notebook_dir) else {
             self.flash(t!("preview-notebook-venv-no-folder"));
             return;
         };
@@ -755,6 +784,18 @@ impl App {
                 && d.notebook.as_ref().is_some_and(|v| v.notebook().is_some())
         });
         shown && self.preview.notebook.layout.area.contains(x, y)
+    }
+
+    /// 是否正在拖动 `cell` 的裁剪输出滚动条。
+    pub(crate) fn notebook_output_dragging(&self, cell: usize) -> bool {
+        self.preview.notebook.output_drag_cell == Some(cell)
+            && matches!(
+                self.pointer.drag,
+                crate::app::Drag::Scrollbar {
+                    bar: winc_layout::Scrollbar::NotebookOutput,
+                    ..
+                }
+            )
     }
 
     /// 当前标签显示笔记本时，(`x`, `y`) 是否位于可以编辑的单元格文字上（或正在编辑的格子里）。
@@ -792,9 +833,41 @@ impl App {
         })
     }
 
-    /// 按滚轮位移滚动当前标签的笔记本。
+    /// 按滚轮位移滚动当前标签的笔记本；鼠标在裁剪的输出区上时先滚该输出。
     pub(crate) fn scroll_notebook(&mut self, dx: f32, dy: f32) {
         let delta = if dx.abs() > dy.abs() { dx } else { dy };
+        let (mx, my) = self.pointer.mouse;
+        let target = self
+            .preview
+            .notebook
+            .layout
+            .output_scrolls
+            .iter()
+            .find(|bar| {
+                bar.body.contains(mx, my)
+                    || (mx >= bar.track.x - 4.0
+                        && mx <= bar.track.right() + 4.0
+                        && my >= bar.track.y
+                        && my <= bar.track.bottom())
+            })
+            .map(|bar| (bar.cell, bar.max_scroll));
+        if let Some((cell, max)) = target {
+            let cur = self
+                .preview
+                .notebook
+                .output_scroll
+                .get(&cell)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, max);
+            let next = (cur - delta).clamp(0.0, max);
+            // 滚到两端后把余下的滚动交给整个笔记本。
+            if (next - cur).abs() > 0.01 {
+                self.preview.notebook.output_scroll.insert(cell, next);
+                self.request_redraw();
+                return;
+            }
+        }
         let max = self.preview.notebook.layout.max_scroll;
         self.preview.notebook.scroll =
             (self.preview.notebook.scroll - f64::from(delta)).clamp(0.0, max);
@@ -1013,9 +1086,8 @@ impl App {
             self.flash(t!("preview-notebook-no-runtime"));
             return false;
         };
-        // 内核的工作目录：与在项目根目录运行一致，相对路径如 `./data/...` 能直接找到。
-        // 优先用打开的文件夹；只打开了文件时，从笔记本所在目录向上找项目根（含 `.git`、
-        // `pyproject.toml` 等）；都找不到才用笔记本所在目录。
+        // 内核的工作目录：笔记本所在目录（与 Jupyter/Zed 一致），使相对路径（如
+        // `../data/...`）按笔记本位置解析。
         let notebook_dir = self
             .editor
             .active()
@@ -1433,98 +1505,6 @@ impl App {
             self.preview.notebook.selected = (new_first..new_first + count).collect();
             self.preview.notebook.selection_anchor = anchor_offset.map(|offset| new_first + offset);
             self.request_redraw();
-        }
-    }
-
-    /// 把包含 `cell` 的选中单元格整体移到插入位置 `target`（0 到格数之间）。
-    fn notebook_move_cells_to(&mut self, cell: usize, target: usize) {
-        self.notebook_commit_edit();
-        let Some(notebook) = self.active_notebook() else {
-            return;
-        };
-        let len = notebook.cells.len();
-        if len <= 1 {
-            return;
-        }
-        let mut cells = self.notebook_selected_cells();
-        cells.retain(|&index| index < len);
-        if cells.is_empty() || !cells.contains(&cell) {
-            cells = vec![cell.min(len - 1)];
-        }
-        cells.sort_unstable();
-        cells.dedup();
-        let first = cells[0];
-        let last = *cells.last().unwrap();
-        let count = last - first + 1;
-        let target = target.min(len);
-        // 放回原位（选区前或选区后紧邻）以及选区内部都不移动。
-        let insert_at = if target <= first {
-            target
-        } else if target > last + 1 {
-            target - count
-        } else {
-            return;
-        };
-        if insert_at == first {
-            return;
-        }
-        let focus = self.preview.notebook.focus.unwrap_or(cell);
-        let focus_offset = focus.saturating_sub(first).min(count - 1);
-        let anchor_offset = self
-            .preview
-            .notebook
-            .selection_anchor
-            .map(|anchor| anchor.saturating_sub(first).min(count - 1));
-        let mut notebook = (*notebook).clone();
-        let moved: Vec<winc_notebook::Cell> = notebook.cells.drain(first..=last).collect();
-        let insert_at = insert_at.min(notebook.cells.len());
-        notebook.cells.splice(insert_at..insert_at, moved);
-        let new_focus = (insert_at + focus_offset).min(len - 1);
-        self.preview.notebook.edit = None;
-        self.notebook_reset_cell_ui();
-        if self.rewrite_notebook(notebook) {
-            self.preview.notebook.focus = Some(new_focus);
-            self.preview.notebook.selected = (insert_at..insert_at + count).collect();
-            self.preview.notebook.selection_anchor = anchor_offset.map(|offset| insert_at + offset);
-            self.request_redraw();
-        }
-    }
-
-    /// 鼠标拖动到 `y` 时，按各单元格的中线算出插入位置。
-    fn notebook_drop_target_at(&self, y: f32) -> usize {
-        for slot in &self.preview.notebook.layout.cells {
-            if y < slot.card.y + slot.card.h / 2.0 {
-                return slot.cell;
-            }
-        }
-        self.preview.notebook.layout.cells.len()
-    }
-
-    /// 拖动单元格期间更新目标插入位置并重绘插入指示线。
-    pub(crate) fn notebook_drag_move(&mut self, y: f32) {
-        let crate::app::Drag::NotebookMove { cell, target } = self.pointer.drag else {
-            return;
-        };
-        let next = self.notebook_drop_target_at(y);
-        if next != target {
-            self.pointer.drag = crate::app::Drag::NotebookMove { cell, target: next };
-            self.request_redraw();
-        }
-    }
-
-    /// 松开鼠标时把拖动的单元格放到目标位置。
-    pub(crate) fn notebook_finish_move(&mut self) {
-        let crate::app::Drag::NotebookMove { cell, target } = self.pointer.drag else {
-            return;
-        };
-        self.notebook_move_cells_to(cell, target);
-    }
-
-    /// 正在拖动单元格时返回目标插入位置，供绘制插入指示线。
-    pub(crate) fn notebook_drag_target(&self) -> Option<usize> {
-        match self.pointer.drag {
-            crate::app::Drag::NotebookMove { target, .. } => Some(target),
-            _ => None,
         }
     }
 
@@ -2030,29 +2010,6 @@ impl App {
             }
             self.preview.notebook.kernel.picker = None;
             self.request_redraw();
-        }
-        // 拖动单元格的把手：按下后按住鼠标可把选中的单元格移到别处。
-        if let Some(slot) = self
-            .preview
-            .notebook
-            .layout
-            .cells
-            .iter()
-            .find(|slot| slot.grip.contains(x, y))
-            .copied()
-        {
-            self.notebook_commit_edit();
-            if !self.preview.notebook.selected.contains(&slot.cell) {
-                self.preview.notebook.selected = vec![slot.cell];
-                self.preview.notebook.selection_anchor = Some(slot.cell);
-            }
-            self.preview.notebook.focus = Some(slot.cell);
-            self.pointer.drag = crate::app::Drag::NotebookMove {
-                cell: slot.cell,
-                target: slot.cell,
-            };
-            self.request_redraw();
-            return;
         }
         // 工具栏、状态栏、右侧操作栏和单元格上的按钮。
         let pressed = self
@@ -2883,5 +2840,30 @@ impl App {
             self.glide_pane_to(ScrollTarget::Notebook, to);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_working_dir_is_notebook_folder() {
+        // 笔记本在子目录时，内核工作目录必须是笔记本所在目录（相对路径如 ../data/...）。
+        let root = PathBuf::from("/work/project");
+        let notebook_dir = root.join("notebooks");
+        assert_eq!(
+            kernel_working_dir(Some(root.clone()), Some(notebook_dir.clone())),
+            Some(notebook_dir)
+        );
+        // 创建 .venv 仍用项目根目录。
+        assert_eq!(
+            project_root(Some(root.clone()), Some(root.join("notebooks"))),
+            Some(root)
+        );
+        // 没有文件路径时退回工作区根目录。
+        let root = PathBuf::from("/work/project2");
+        assert_eq!(kernel_working_dir(Some(root.clone()), None), Some(root));
+        assert_eq!(kernel_working_dir(None, None), None);
     }
 }

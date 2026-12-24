@@ -192,6 +192,7 @@ impl SettingsPage {
                 }
                 if !cfg!(target_os = "macos") {
                     interface.push(S::SystemTitleBar);
+                    interface.push(S::HideWindowControls);
                 }
                 vec![
                     group(t!("settings-group-theme"), {
@@ -679,9 +680,12 @@ impl Setting {
             | S::UiFont
             | S::UiSize
             | S::FontWeight => SettingsPage::Appearance,
-            S::Zoom | S::StatusBar | S::Animations | S::SmoothScrolling | S::SystemTitleBar => {
-                SettingsPage::Appearance
-            }
+            S::Zoom
+            | S::StatusBar
+            | S::Animations
+            | S::SmoothScrolling
+            | S::SystemTitleBar
+            | S::HideWindowControls => SettingsPage::Appearance,
             S::BackgroundImage
             | S::BackgroundFit
             | S::BackgroundOpacity

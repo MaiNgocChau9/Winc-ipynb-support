@@ -535,6 +535,40 @@ impl App {
                 grab,
             } => self.drag_terminal_scrollbar(y, grab),
             Drag::Scrollbar {
+                bar: Scrollbar::Notebook,
+                grab,
+            } => {
+                if let Some((track, thumb)) = self.preview.notebook.layout.scrollbar {
+                    let max = self.preview.notebook.layout.max_scroll as f32;
+                    let room = (track.h - thumb.h).max(1.0);
+                    let t = ((y - grab - track.y) / room).clamp(0.0, 1.0);
+                    self.preview.notebook.scroll = f64::from(t * max);
+                }
+                self.request_redraw();
+            }
+            Drag::Scrollbar {
+                bar: Scrollbar::NotebookOutput,
+                grab,
+            } => {
+                if let Some(cell) = self.preview.notebook.output_drag_cell
+                    && let Some(bar) = self
+                        .preview
+                        .notebook
+                        .layout
+                        .output_scrolls
+                        .iter()
+                        .find(|bar| bar.cell == cell)
+                {
+                    let room = (bar.track.h - bar.thumb.h).max(1.0);
+                    let t = ((y - grab - bar.track.y) / room).clamp(0.0, 1.0);
+                    self.preview
+                        .notebook
+                        .output_scroll
+                        .insert(cell, t * bar.max_scroll);
+                }
+                self.request_redraw();
+            }
+            Drag::Scrollbar {
                 bar: Scrollbar::Markdown,
                 grab,
             } => {
@@ -638,7 +672,6 @@ impl App {
             Drag::ImageResize => self.drag_image_resize(x),
             Drag::TableCells => self.drag_table(x, y),
             Drag::NotebookCell { .. } => self.notebook_drag_select(x, y),
-            Drag::NotebookMove { .. } => self.notebook_drag_move(y),
             Drag::Field => {
                 if let Some(field) = self.focused_field() {
                     let pos = field.view.position_at_point(x, y);
