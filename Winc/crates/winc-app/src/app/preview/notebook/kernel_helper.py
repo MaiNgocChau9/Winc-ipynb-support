@@ -87,6 +87,12 @@ def main():
         version = None
     send({"type": "ready", "version": version, "kernel": km.kernel_name})
 
+    def stop_kernel():
+        try:
+            km.shutdown_kernel(now=True)
+        except Exception:  # noqa: BLE001 - 内核已经退出时关闭会失败
+            pass
+
     jobs = []
     stop = False
     while not stop:
@@ -109,7 +115,7 @@ def main():
                         pass
                 elif name == "execute":
                     jobs.append(op)
-        if not jobs:
+        if not jobs or stop:
             break
         job = jobs.pop(0)
         job_id = job.get("id")
@@ -141,6 +147,9 @@ def main():
                         jobs.append(op)
                     elif name == "shutdown":
                         stop = True
+                        # 正在执行时也立即关掉内核，不等这一格结束。
+                        stop_kernel()
+                        break
                 continue
             if msg.get("parent_header", {}).get("msg_id") != msg_id:
                 continue
@@ -153,6 +162,7 @@ def main():
                 send(
                     {
                         "type": "stream",
+                        "id": job_id,
                         "name": content.get("name", "stdout"),
                         "text": content.get("text", ""),
                     }
@@ -163,6 +173,7 @@ def main():
                 send(
                     {
                         "type": "display",
+                        "id": job_id,
                         "result": kind == "execute_result",
                         "data": content.get("data", {}),
                         "metadata": content.get("metadata", {}),
@@ -173,13 +184,16 @@ def main():
                 send(
                     {
                         "type": "error",
+                        "id": job_id,
                         "ename": content.get("ename", ""),
                         "evalue": content.get("evalue", ""),
                         "traceback": content.get("traceback", []),
                     }
                 )
             elif kind == "clear_output":
-                send({"type": "clear"})
+                send({"type": "clear", "id": job_id})
+        if stop:
+            break
         try:
             reply = kc.get_shell_msg(timeout=5)
             count = reply.get("content", {}).get("execution_count", count)
@@ -191,10 +205,7 @@ def main():
         kc.stop_channels()
     except Exception:  # noqa: BLE001
         pass
-    try:
-        km.shutdown_kernel(now=True)
-    except Exception:  # noqa: BLE001
-        pass
+    stop_kernel()
 
 
 if __name__ == "__main__":

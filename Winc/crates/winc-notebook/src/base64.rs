@@ -103,8 +103,12 @@ pub fn decode(input: &str, limit: usize) -> Result<Vec<u8>, Base64Error> {
     let mut acc = 0u32;
     let mut bits = 0u32;
     for &byte in body.as_bytes() {
-        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'=') {
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
             continue;
+        }
+        // 填充符之后的内容不再解码，与上面统计长度时的 `break` 保持一致。
+        if byte == b'=' {
+            break;
         }
         let Some(value) = sextet(byte) else {
             // 第一个循环已经检查过，理论到不了这里；保持防御性。
@@ -156,6 +160,18 @@ mod tests {
         assert_eq!(decode("Z", 16), Err(Base64Error::InvalidLength));
         assert_eq!(
             decode("Zm9v", 2),
+            Err(Base64Error::TooLarge { size: 3, limit: 2 })
+        );
+    }
+
+    #[test]
+    fn stops_decoding_at_padding() {
+        // `=` 之后的数据不算，既不进入输出，也不能绕过大小上限。
+        assert_eq!(decode("Zm9v=AAAA", 3).unwrap(), b"foo");
+        assert_eq!(decode("Zm9v\n=Zm9v", 3).unwrap(), b"foo");
+        assert_eq!(decode("Zg==AAAA", 1).unwrap(), b"f");
+        assert_eq!(
+            decode("Zm9v=Zm9v", 2),
             Err(Base64Error::TooLarge { size: 3, limit: 2 })
         );
     }

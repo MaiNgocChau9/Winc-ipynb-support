@@ -371,9 +371,18 @@ fn draw_search_bar(
     caret = caret.or(replace_caret);
 
     // 「替换」「全部替换」是图标按钮，位于「下一个」「关闭」的正下方；没有结果时置灰。
+    // 笔记本只看渲染后的 Markdown 或输出时源码命中不在结果里，替换按钮同样置灰。
+    let can_replace = can_step
+        && (!app.notebook_find_active()
+            || app
+                .preview
+                .notebook
+                .find
+                .part_filter()
+                .includes(crate::app::preview::notebook::find::MatchPart::Source));
     for button in [SearchButton::ReplaceOne, SearchButton::ReplaceAll] {
         let rect = parts.rect(button);
-        draw_button(frame, p, rect, bar, can_step && hovered(button), false);
+        draw_button(frame, p, rect, bar, can_replace && hovered(button), false);
 
         if button == SearchButton::ReplaceOne {
             icons::replace_one(frame, center(rect), step, bar);

@@ -744,19 +744,36 @@ fn draw_runtime_picker(
     }
     let mut rows = Vec::with_capacity(count);
     let m = frame.metrics(font);
-    for (i, runtime) in app.preview.notebook.kernel.runtimes.iter().enumerate() {
+    let rows_area = Rect::new(panel.x, panel.y, panel.w, rows_h).intersect(area);
+    let capacity = (((rows_h - 8.0).max(0.0)) / RUNTIME_ROW_H).floor().max(1.0) as usize;
+    // 解释器太多时只画能放下的行，并滚动到当前选中项可见。
+    let first = if count > capacity {
+        selected.saturating_sub(capacity - 1).min(count - capacity)
+    } else {
+        0
+    };
+    let (mx, my) = app.mouse_position();
+    let cursor = app.cursor_inside();
+    for (offset, i) in (first..count).enumerate() {
+        if offset >= capacity {
+            break;
+        }
+        let runtime = &app.preview.notebook.kernel.runtimes[i];
         let row = Rect::new(
             panel.x + 4.0,
-            panel.y + 4.0 + i as f32 * RUNTIME_ROW_H,
+            panel.y + 4.0 + offset as f32 * RUNTIME_ROW_H,
             panel.w - 8.0,
             RUNTIME_ROW_H,
         );
-        if row.y >= clip.bottom() {
+        let row_clip = row.intersect(rows_area);
+        if row_clip.w <= 0.0 || row_clip.h <= 0.0 {
             break;
         }
-        let row_clip = row.intersect(clip);
+        let hovered = cursor && i != selected && row.contains(mx, my);
         if i == selected {
             frame.surface_clipped(row, 5.0, p.hover, row_clip);
+        } else {
+            hover_bg(frame, row, hovered, p, row_clip);
         }
         let baseline = row.y + 5.0 + (size - (m.ascent + m.descent)) / 2.0 + m.ascent;
         frame.text(

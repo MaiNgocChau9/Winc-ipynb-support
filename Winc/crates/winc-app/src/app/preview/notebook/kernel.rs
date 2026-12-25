@@ -6,9 +6,11 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use winc_config::Json;
 use winc_notebook::{MimeBundle, StreamName};
@@ -52,10 +54,15 @@ pub(crate) enum KernelEvent {
         id: u64,
         execution_count: Option<i64>,
     },
-    /// 流输出。
-    Stream { name: StreamName, text: String },
+    /// 流输出（`id` 是产生它的执行请求编号）。
+    Stream {
+        id: u64,
+        name: StreamName,
+        text: String,
+    },
     /// 一条显示数据；`result` 为真时是这一格的显示结果（`execute_result`）。
     Display {
+        id: u64,
         result: bool,
         data: MimeBundle,
         metadata: Json,
@@ -63,12 +70,13 @@ pub(crate) enum KernelEvent {
     },
     /// 一条错误（异常回溯）。
     Error {
+        id: u64,
         ename: String,
         evalue: String,
         traceback: Vec<String>,
     },
     /// 清空这一格的输出（`clear_output`）。
-    Clear,
+    Clear { id: u64 },
     /// 一格执行结束。
     Done {
         id: u64,
@@ -96,6 +104,8 @@ pub(crate) struct KernelClient {
     next_id: u64,
     /// 是否需要把内核进程关掉（[`Drop`] 中执行）。
     ended: bool,
+    /// helper 脚本的临时文件；关闭时删掉。
+    script: PathBuf,
 }
 
 impl KernelClient {
@@ -123,9 +133,13 @@ impl KernelClient {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("{}: {error}", runtime.python.display()))?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                remove_script(&script);
+                return Err(format!("{}: {error}", runtime.python.display()));
+            }
+        };
         let stdin = child
             .stdin
             .take()
@@ -181,6 +195,7 @@ impl KernelClient {
             version: None,
             next_id: 0,
             ended: false,
+            script,
         })
     }
 
@@ -218,17 +233,35 @@ impl KernelClient {
         self.send(&message.compact())
     }
 
-    /// 关掉内核进程。
+    /// 关掉内核进程：先让 helper 关闭它启动的 ipykernel，等 helper 退出；超时再强制结束。
     pub(crate) fn shutdown(&mut self) {
         if self.ended {
             return;
         }
         self.ended = true;
         let message = Json::object([("op", Json::String("shutdown".to_owned()))]);
-        self.send(&message.compact());
-        // helper 关闭内核要一点时间；不等待，直接结束进程组里的 helper。
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // `send` 在 `ended` 后拒绝写入，这里直接发给 helper。
+        let _ = self
+            .stdin
+            .write_all(message.compact().as_bytes())
+            .and_then(|()| self.stdin.write_all(b"\n"))
+            .and_then(|()| self.stdin.flush());
+        // helper 关闭内核要一点时间；不等太久，超时就强制结束 helper。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+        remove_script(&self.script);
     }
 
     /// 写一行消息给 helper。
@@ -259,9 +292,24 @@ impl Drop for KernelClient {
     reason = "helper 脚本和它启动的内核都在本机运行，临时目录也在本机"
 )]
 fn helper_script() -> Result<PathBuf, String> {
-    let path = std::env::temp_dir().join(format!("winc-notebook-kernel-{}.py", std::process::id()));
+    // 每个内核单独一个文件，删掉时不会影响同一进程里其他窗口的内核。
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "winc-notebook-kernel-{}-{serial}.py",
+        std::process::id()
+    ));
     std::fs::write(&path, KERNEL_HELPER).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(path)
+}
+
+/// 删除 helper 的临时脚本；失败时忽略（例如文件已被清理）。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "helper 脚本在本机临时目录，由本进程创建"
+)]
+fn remove_script(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// 把 helper 送来的一行 JSON 变成事件；不认识的类型返回 `None`。
@@ -288,6 +336,7 @@ fn parse_event(line: &str) -> Option<KernelEvent> {
         "stream" => {
             let name = value.get("name").and_then(Json::as_str).unwrap_or("stdout");
             KernelEvent::Stream {
+                id: value.get("id").and_then(Json::as_number)? as u64,
                 name: StreamName::parse(name),
                 text: value.get("text").and_then(Json::as_str)?.to_owned(),
             }
@@ -295,6 +344,7 @@ fn parse_event(line: &str) -> Option<KernelEvent> {
         "display" => {
             let data = value.get("data")?.as_object()?;
             KernelEvent::Display {
+                id: value.get("id").and_then(Json::as_number)? as u64,
                 result: value.get("result").and_then(Json::as_bool).unwrap_or(false),
                 data: MimeBundle::from(data.clone()),
                 metadata: value.get("metadata").cloned().unwrap_or(Json::Null),
@@ -302,6 +352,7 @@ fn parse_event(line: &str) -> Option<KernelEvent> {
             }
         }
         "error" => KernelEvent::Error {
+            id: value.get("id").and_then(Json::as_number)? as u64,
             ename: value
                 .get("ename")
                 .and_then(Json::as_str)
@@ -323,7 +374,9 @@ fn parse_event(line: &str) -> Option<KernelEvent> {
                 })
                 .unwrap_or_default(),
         },
-        "clear" => KernelEvent::Clear,
+        "clear" => KernelEvent::Clear {
+            id: value.get("id").and_then(Json::as_number)? as u64,
+        },
         "done" => KernelEvent::Done {
             id: value.get("id").and_then(Json::as_number)? as u64,
             execution_count: count(&value),
@@ -337,4 +390,31 @@ fn parse_event(line: &str) -> Option<KernelEvent> {
         ),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_events_keep_execution_id() {
+        assert!(matches!(
+            parse_event(r#"{"type":"stream","id":7,"name":"stdout","text":"hi"}"#),
+            Some(KernelEvent::Stream { id: 7, .. })
+        ));
+        assert!(matches!(
+            parse_event(r#"{"type":"display","id":8,"result":false,"data":{},"metadata":{}}"#),
+            Some(KernelEvent::Display { id: 8, .. })
+        ));
+        assert!(matches!(
+            parse_event(r#"{"type":"error","id":9,"ename":"E","evalue":"x","traceback":[]}"#),
+            Some(KernelEvent::Error { id: 9, .. })
+        ));
+        assert!(matches!(
+            parse_event(r#"{"type":"clear","id":10}"#),
+            Some(KernelEvent::Clear { id: 10 })
+        ));
+        // 旧格式没有执行编号的事件不再接收，避免把旧输出塞给新的格。
+        assert!(parse_event(r#"{"type":"stream","name":"stdout","text":"hi"}"#).is_none());
+    }
 }

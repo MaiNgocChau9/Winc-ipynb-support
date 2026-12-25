@@ -188,6 +188,104 @@ fn notebook_find_regex_replacement_expands_groups() {
 }
 
 #[test]
+fn notebook_replace_all_respects_part_filter() {
+    use crate::app::preview::notebook::find::FindPartFilter;
+    use winc_layout::SearchButton;
+
+    let dir = search_folder("notebook-replace-filter");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.open_search(true);
+    set_query(&mut app, "alpha");
+    app.bars.find.replace_input.set_text("beta");
+    app.bars.search.replacement = "beta".to_owned();
+    let original = sources(&app);
+
+    // 只看源码：全部替换照常生效。先切换过滤器，再修改查询让结果不被当前命中影响。
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(
+        app.preview.notebook.find.part_filter(),
+        FindPartFilter::Source
+    );
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(
+        app.preview.notebook.find.part_filter(),
+        FindPartFilter::RenderedMarkdown
+    );
+    app.replace_all();
+    assert_eq!(sources(&app), original);
+
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(
+        app.preview.notebook.find.part_filter(),
+        FindPartFilter::Output
+    );
+    app.replace_all();
+    assert_eq!(sources(&app), original);
+
+    app.press_search_button(SearchButton::Filter);
+    assert_eq!(app.preview.notebook.find.part_filter(), FindPartFilter::All);
+    app.replace_all();
+    assert!(
+        sources(&app)
+            .iter()
+            .all(|source| !source.contains("alpha") && source.contains("beta"))
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_edit_scrolls_caret_into_view() {
+    use crate::app::preview::notebook::edit::CellEdit;
+
+    let dir = search_folder("notebook-caret-scroll");
+    let path = dir.join("demo.ipynb");
+    let source: String = (0..120).map(|i| format!("value_{i} = {i}\n")).collect();
+    let escaped = source.replace('\n', "\\n");
+    let json = format!(
+        "{{\"cells\": [{{\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {{}}, \"outputs\": [], \"source\": \"{escaped}\"}}], \"metadata\": {{}}, \"nbformat\": 4, \"nbformat_minor\": 5}}"
+    );
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+    assert_eq!(app.preview.notebook.scroll, 0.0);
+
+    // 光标在长单元格末尾：进入编辑后应滚动到光标处。
+    app.preview.notebook.edit = Some(CellEdit::new(0, source.clone(), source.len()));
+    paint(&mut app);
+    app.notebook_ensure_caret_visible();
+    assert!(app.preview.notebook.scroll > 0.0);
+    paint(&mut app);
+    let content = app.preview.notebook.layout.content;
+    let slot = app
+        .preview
+        .notebook
+        .layout
+        .cells
+        .iter()
+        .find(|slot| slot.cell == 0)
+        .copied()
+        .unwrap();
+    let line_h = app.preview.notebook.layout.line_height;
+    let (line, _) = app
+        .preview
+        .notebook
+        .edit
+        .as_ref()
+        .unwrap()
+        .line_col(source.len());
+    let top = slot.text.1 + line as f32 * line_h;
+    let bottom = top + line_h;
+    assert!(top >= content.y && bottom <= content.bottom());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn notebook_full_width_reflows_live_during_width_animation() {
     use crate::app::animation::{Clock, SIDEBAR_ANIMATION};
     use crate::app::workspace::tree::SidebarMotion;
@@ -878,6 +976,162 @@ fn notebook_clipped_output_scrolls_with_wheel_and_drag() {
         dragged,
         bar.max_scroll
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_runtime_picker_scrolls_and_keeps_rows_above_venv_button() {
+    use crate::app::preview::notebook::NotebookButton;
+    use crate::app::preview::notebook::kernel::Runtime;
+
+    let dir = search_folder("notebook-runtime-picker");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.preview.notebook.kernel.runtimes = (0..30)
+        .map(|i| {
+            Runtime::new(
+                PathBuf::from(format!("C:/Python{i}/python.exe")),
+                Some("3.12.0"),
+                format!("/env/{i}"),
+            )
+        })
+        .collect();
+    app.preview.notebook.kernel.discovered = true;
+    app.preview.notebook.kernel.picker = Some(29);
+    paint_once(&mut app);
+
+    let button = app
+        .preview
+        .notebook
+        .layout
+        .buttons
+        .iter()
+        .find(|(_, id)| *id == NotebookButton::CreateVenv)
+        .map(|(rect, _)| *rect)
+        .expect("解释器列表应显示创建虚拟环境按钮");
+    let rows = &app.preview.notebook.layout.runtimes;
+    assert!(!rows.is_empty());
+    assert!(rows.len() < 30, "列表放不下时应只画可见行");
+    assert!(
+        rows.iter().any(|(_, index)| *index == 29),
+        "当前选中的解释器应滚动到列表可见范围内"
+    );
+    for (row, _) in rows {
+        assert!(
+            row.bottom() <= button.y,
+            "解释器行 {row:?} 不应盖住创建虚拟环境按钮 {button:?}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_picker_other_keys_close_without_cell_action() {
+    use crate::app::preview::notebook::kernel::Runtime;
+
+    let dir = search_folder("notebook-picker-key");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+    let before = sources(&app);
+
+    app.preview.notebook.kernel.runtimes = vec![Runtime::new(
+        PathBuf::from("python"),
+        Some("3.12.0"),
+        "system",
+    )];
+    app.preview.notebook.kernel.discovered = true;
+    app.preview.notebook.kernel.picker = Some(0);
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+
+    // 列表打开时按 `a`（命令模式下是插入单元格）只应关闭列表，不能改笔记本。
+    assert!(command_char(&mut app, "a", false));
+    assert!(app.preview.notebook.kernel.picker.is_none());
+    assert_eq!(sources(&app), before);
+    assert!(app.preview.notebook.edit.is_none());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_cell_edits_keep_kernel_cell_indices_in_sync() {
+    use crate::app::preview::notebook::RunningCell;
+    use std::collections::VecDeque;
+    use winit::keyboard::{ModifiersState, NamedKey};
+
+    let dir = search_folder("notebook-kernel-indices");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    let running_cell = |app: &App| {
+        app.preview
+            .notebook
+            .kernel
+            .running
+            .as_ref()
+            .map(|running| running.cell)
+    };
+    let queue = |app: &App| {
+        app.preview
+            .notebook
+            .kernel
+            .queue
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+
+    app.preview.notebook.kernel.running = Some(RunningCell {
+        cell: 2,
+        id: 7,
+        outputs: Vec::new(),
+        count: None,
+    });
+    app.preview.notebook.kernel.queue = VecDeque::from([1]);
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+
+    // 在格 1 下方插入新格（新格号为 2）：运行中的格 2 移到 3，排队的格 1 不变。
+    assert!(command_char(&mut app, "b", false));
+    assert_eq!(sources(&app).len(), 4);
+    assert_eq!(running_cell(&app), Some(3));
+    assert_eq!(queue(&app), vec![1]);
+    app.notebook_commit_edit();
+
+    // 删除正在运行的格 3：运行状态清除，排队的格号不受影响。
+    app.preview.notebook.focus = Some(3);
+    app.preview.notebook.selected = vec![3];
+    assert!(command_char(&mut app, "d", false));
+    assert!(command_char(&mut app, "d", false));
+    assert_eq!(sources(&app).len(), 3);
+    assert_eq!(running_cell(&app), None);
+    assert_eq!(queue(&app), vec![1]);
+
+    // 把格 1 上移到 0：运行中的格 1 变 0，排队的格 0 变 1。
+    app.preview.notebook.kernel.running = Some(RunningCell {
+        cell: 1,
+        id: 8,
+        outputs: Vec::new(),
+        count: None,
+    });
+    app.preview.notebook.kernel.queue = VecDeque::from([0]);
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+    app.pointer.modifiers = ModifiersState::ALT;
+    assert!(command_named(&mut app, NamedKey::ArrowUp, false));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(running_cell(&app), Some(0));
+    assert_eq!(queue(&app), vec![1]);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

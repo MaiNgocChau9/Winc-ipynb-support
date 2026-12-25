@@ -617,3 +617,39 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
   đều đã gồm NB-007…NB-011, cuộn output và setting ẩn nút cửa sổ. Full test
   `cargo test --locked -p winc-app --lib` → 450 passed, 0 failed, 6 ignored. Đã tắt winc,
   khôi phục config và dọn ảnh/log tạm.
+- 2026-12-25 (NB-012…NB-014 — rà soát còn lỗi): sửa 3 lỗi phát hiện khi review.
+  (1) NB-012: `notebook_insert_text` (IME) so `revision()` trước/sau rồi gọi
+  `notebook_after_edit(changed)` để tăng `live_version`, chữ IME hiện ngay.
+  (2) NB-013: `KernelClient::shutdown` gửi thẳng lệnh `shutdown` (trước đây `ended = true`
+  chặn `send` nên helper không nhận được), đợi helper thoát tối đa 3s rồi mới kill;
+  `kernel_helper.py` gọi `shutdown_kernel(now=True)` ngay cả khi đang chạy cell và thoát
+  sạch; script tạm đặt tên riêng từng kernel và được xoá khi đóng/spawn lỗi.
+  (3) NB-014: `base64::decode` dừng giải mã ở ký tự `=` đầu tiên, khớp vòng đếm kích thước;
+  thêm test `stops_decoding_at_padding`.
+  (4) NB-015: `change_case` quy đổi vị trí con trỏ theo số ký tự sang chuỗi mới để luôn nằm
+  trên char boundary; bổ sung kiểm tra trong `change_case_selection_caret_and_multi`.
+  `cargo fmt --all`; `cargo test --locked -p winc-notebook base64` → 5 passed;
+  `cargo test --locked -p winc-app --lib notebook` → **45/45 pass**. Chưa kiểm chứng GUI.
+- 2026-12-25 (NB-016/NB-017 — tiếp tục rà lỗi + giao diện người dùng):
+  (1) NB-016: `notebook_replace_all` chỉ thay khi bộ lọc Find gồm Source (qua mới thêm
+  `FindPartFilter::includes` thành `pub(crate)`), ngược lại báo `editor-replace-none`;
+  nút Replace/Replace All trong `view/find_bar.rs` mờ khi bộ lọc không gồm Source; thêm test
+  `notebook_replace_all_respects_part_filter`.
+  (2) NB-017: thêm `notebook_ensure_caret_visible` để tự cuộn notebook giữ con trỏ trong
+  vùng nhìn thấy khi gõ, di chuyển con trỏ, bắt đầu sửa, kéo chọn và IME; gọi trong
+  `notebook_after_edit`, nhánh edit của `notebook_key`, `notebook_start_edit`,
+  `notebook_drag_select`; thêm test `notebook_edit_scrolls_caret_into_view`.
+  `cargo fmt --all`; `cargo test --locked -p winc-app --lib notebook` → **47/47 pass**.
+  Chưa kiểm chứng GUI (tự cuộn ô dài, nút Replace mờ theo bộ lọc).
+- 2026-12-25 (NB-018…NB-020 — rà thêm lỗi còn sót):
+  (1) NB-018: danh sách chọn Python chỉ vẽ số hàng vừa khung, cuộn theo mục đang chọn,
+  thêm hover và không để hàng đè nút tạo `.venv`; phím khác khi danh sách mở chỉ đóng
+  danh sách, không chạy lệnh ô. Test `notebook_runtime_picker_scrolls_and_keeps_rows_above_venv_button`,
+  `notebook_picker_other_keys_close_without_cell_action`.
+  (2) NB-019: thêm `notebook_remap_kernel_cells` để cập nhật ô đang chạy/hàng đợi khi
+  chèn/xoá/di chuyển/paste/đổi loại ô; xoá thêm `output_scroll`/`output_drag_cell` khi reset
+  trạng thái output. Test `notebook_cell_edits_keep_kernel_cell_indices_in_sync`.
+  (3) NB-020: helper gửi `id` kèm stream/display/error/clear; `poll_kernel` chỉ nhận sự kiện
+  khớp `running.id` để output cũ không gắn vào ô mới. Test `output_events_keep_execution_id`.
+  `cargo fmt --all`; `cargo test --locked -p winc-app --lib notebook` → **51/51 pass**.
+  Chưa kiểm chứng GUI và chưa chạy kernel Python thật.

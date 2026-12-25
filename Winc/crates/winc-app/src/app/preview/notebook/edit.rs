@@ -564,7 +564,14 @@ impl CellEdit {
                 changed = true;
             }
             let (anchor, caret) = if empty {
-                let rel = sel.caret.saturating_sub(from).min(new.len());
+                // 按字符数把光标位置映射到新文字，避免大小写转换改变字节长度后落在字符中间。
+                let rel = sel.caret.saturating_sub(from);
+                let chars = self.text[from..from + rel.min(old.len())].chars().count();
+                let rel = new
+                    .char_indices()
+                    .nth(chars)
+                    .map(|(i, _)| i)
+                    .unwrap_or(new.len());
                 (rel, rel)
             } else if sel.anchor <= sel.caret {
                 (0, new.len())
@@ -3496,6 +3503,13 @@ mod tests {
         assert!(e.undo());
         assert_eq!(e.text, "abc");
         assert!(!e.undo());
+        // 大小写转换改变字节长度时，光标仍落在字符边界上。
+        let mut e = edit("İx");
+        e.move_to("İ".len(), false);
+        e.change_case(Case::Lower);
+        assert!(e.caret <= e.text.len());
+        assert!(e.text.is_char_boundary(e.caret));
+        assert!(e.text.is_char_boundary(e.anchor));
     }
 
     #[test]

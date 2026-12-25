@@ -980,8 +980,10 @@ impl App {
         if text.is_empty() {
             return true;
         }
+        let before = edit.revision();
         edit.insert_typed(text);
-        self.request_redraw();
+        let changed = edit.revision() != before;
+        self.notebook_after_edit(changed);
         true
     }
 
@@ -1265,10 +1267,12 @@ impl App {
             && edit.cell == cell
         {
             edit.move_to(caret, extend);
+            self.notebook_ensure_caret_visible();
             return;
         }
         self.notebook_commit_edit();
         self.preview.notebook.edit = Some(CellEdit::new(cell, source, caret));
+        self.notebook_ensure_caret_visible();
         self.request_redraw();
     }
 
@@ -1392,6 +1396,7 @@ impl App {
         };
         let at = notebook.insert_cell(at, fresh);
         if self.rewrite_notebook(notebook) {
+            self.notebook_remap_kernel_cells(|cell| Some(if cell >= at { cell + 1 } else { cell }));
             self.notebook_reset_cell_ui();
             let len = self
                 .active_notebook()
@@ -1431,6 +1436,7 @@ impl App {
             self.preview.notebook.edit = None;
             self.notebook_reset_cell_ui();
             if self.rewrite_notebook(notebook) {
+                self.notebook_remap_kernel_cells(|_| None);
                 self.preview.notebook.focus = Some(0);
                 self.preview.notebook.selected = vec![0];
                 self.preview.notebook.selection_anchor = Some(0);
@@ -1447,6 +1453,13 @@ impl App {
         self.preview.notebook.edit = None;
         self.notebook_reset_cell_ui();
         if self.rewrite_notebook(notebook) {
+            self.notebook_remap_kernel_cells(|cell| {
+                if cells.binary_search(&cell).is_ok() {
+                    None
+                } else {
+                    Some(cell - cells.iter().filter(|&&deleted| deleted < cell).count())
+                }
+            });
             let focus = first.min(new_len.saturating_sub(1));
             self.preview.notebook.focus = Some(focus);
             self.preview.notebook.selected = vec![focus];
@@ -1501,6 +1514,18 @@ impl App {
         self.preview.notebook.edit = None;
         self.notebook_reset_cell_ui();
         if self.rewrite_notebook(notebook) {
+            let span = first..=last;
+            self.notebook_remap_kernel_cells(|cell| {
+                if span.contains(&cell) {
+                    Some(insert_at + (cell - first))
+                } else if cell < first && cell >= insert_at {
+                    Some(cell + count)
+                } else if cell > last && cell < insert_at + count {
+                    Some(cell - count)
+                } else {
+                    Some(cell)
+                }
+            });
             self.preview.notebook.focus = Some(new_focus);
             self.preview.notebook.selected = (new_first..new_first + count).collect();
             self.preview.notebook.selection_anchor = anchor_offset.map(|offset| new_first + offset);
@@ -1547,6 +1572,15 @@ impl App {
             changed = true;
         }
         if changed && self.rewrite_notebook(notebook) {
+            if let Some(notebook) = self.active_notebook() {
+                self.notebook_remap_kernel_cells(|cell| {
+                    notebook
+                        .cells
+                        .get(cell)
+                        .is_some_and(|cell| cell.kind.is_code())
+                        .then_some(cell)
+                });
+            }
             self.notebook_reset_output_state();
             self.notebook_normalize_selection(len);
             self.request_redraw();
@@ -1602,6 +1636,9 @@ impl App {
         self.preview.notebook.edit = None;
         self.notebook_reset_cell_ui();
         if self.rewrite_notebook(notebook) {
+            self.notebook_remap_kernel_cells(|cell| {
+                Some(if cell >= at { cell + count } else { cell })
+            });
             let new_len = self
                 .active_notebook()
                 .map(|notebook| notebook.cells.len())
@@ -1699,6 +1736,33 @@ impl App {
         self.preview.notebook.outputs_collapsed.clear();
         self.preview.notebook.outputs_expanded.clear();
         self.preview.notebook.output_menu = None;
+        self.preview.notebook.output_scroll.clear();
+        self.preview.notebook.output_drag_cell = None;
+    }
+
+    /// 单元格顺序变化后，把正在执行和排队等待的格号按 `map` 映射到新格号；
+    /// `map` 返回 `None` 表示该格已删除或不再是代码格。
+    fn notebook_remap_kernel_cells(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        let session = &mut self.preview.notebook.kernel;
+        if let Some(cell) = session.running.as_ref().map(|running| running.cell) {
+            match map(cell) {
+                Some(cell) => {
+                    if let Some(running) = session.running.as_mut() {
+                        running.cell = cell;
+                    }
+                }
+                None => session.running = None,
+            }
+        }
+        let mut queue = VecDeque::new();
+        for cell in session.queue.drain(..) {
+            if let Some(cell) = map(cell)
+                && !queue.contains(&cell)
+            {
+                queue.push_back(cell);
+            }
+        }
+        session.queue = queue;
     }
 
     /// 折叠或展开第 `cell` 格的输出。
@@ -1847,8 +1911,10 @@ impl App {
                         running.count = execution_count;
                     }
                 }
-                KernelEvent::Stream { name, text } => {
-                    if let Some(running) = self.preview.notebook.kernel.running.as_mut() {
+                KernelEvent::Stream { id, name, text } => {
+                    if let Some(running) = self.preview.notebook.kernel.running.as_mut()
+                        && running.id == id
+                    {
                         match running.outputs.last_mut() {
                             Some(Output::Stream {
                                 name: last,
@@ -1872,12 +1938,15 @@ impl App {
                     }
                 }
                 KernelEvent::Display {
+                    id,
                     result,
                     data,
                     metadata,
                     execution_count,
                 } => {
-                    if let Some(running) = self.preview.notebook.kernel.running.as_mut() {
+                    if let Some(running) = self.preview.notebook.kernel.running.as_mut()
+                        && running.id == id
+                    {
                         let output = if result {
                             Output::ExecuteResult {
                                 execution_count,
@@ -1893,11 +1962,14 @@ impl App {
                     }
                 }
                 KernelEvent::Error {
+                    id,
                     ename,
                     evalue,
                     traceback,
                 } => {
-                    if let Some(running) = self.preview.notebook.kernel.running.as_mut() {
+                    if let Some(running) = self.preview.notebook.kernel.running.as_mut()
+                        && running.id == id
+                    {
                         running.outputs.push(Output::Error {
                             ename,
                             evalue,
@@ -1907,8 +1979,10 @@ impl App {
                             self.preview.notebook.live_version.wrapping_add(1);
                     }
                 }
-                KernelEvent::Clear => {
-                    if let Some(running) = self.preview.notebook.kernel.running.as_mut() {
+                KernelEvent::Clear { id } => {
+                    if let Some(running) = self.preview.notebook.kernel.running.as_mut()
+                        && running.id == id
+                    {
                         running.outputs.clear();
                         self.preview.notebook.live_version =
                             self.preview.notebook.live_version.wrapping_add(1);
@@ -2208,15 +2282,60 @@ impl App {
         let col = ((x - slot.text.0) / cell_w).round().max(0.0) as usize;
         let at = edit.offset(line, col);
         self.notebook_start_edit(cell, at, true);
+        self.notebook_ensure_caret_visible();
         self.request_redraw();
     }
 
-    /// 单元格编辑后：文字有改动就刷新缓存版本，并请求重绘。
+    /// 单元格编辑后：文字有改动就刷新缓存版本，并请求重绘；同时滚动让光标保持可见。
     fn notebook_after_edit(&mut self, changed: bool) {
         if changed {
             self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
         }
+        self.notebook_ensure_caret_visible();
         self.request_redraw();
+    }
+
+    /// 正在编辑单元格时，滚动笔记本让主光标留在可见区域内（上下各留一点空隙）。
+    pub(crate) fn notebook_ensure_caret_visible(&mut self) {
+        let Some(edit) = self.preview.notebook.edit.as_ref() else {
+            return;
+        };
+        let Some(slot) = self
+            .preview
+            .notebook
+            .layout
+            .cells
+            .iter()
+            .find(|slot| slot.cell == edit.cell)
+            .copied()
+        else {
+            return;
+        };
+        let view = self.preview.notebook.layout.content;
+        if view.h <= 0.0 {
+            return;
+        }
+        let line_h = self.preview.notebook.layout.line_height.max(1.0);
+        let (line, _) = edit.line_col(edit.caret);
+        let top = slot.text.1 + line as f32 * line_h;
+        let bottom = top + line_h;
+        let margin = (line_h * 0.5).min(view.h * 0.25);
+        let min = view.y + margin;
+        let max = view.bottom() - margin;
+        let mut scroll = self.preview.notebook.scroll as f32;
+        if top < min {
+            scroll -= min - top;
+        } else if bottom > max {
+            scroll += bottom - max;
+        } else {
+            return;
+        }
+        let limit = self.preview.notebook.layout.max_scroll as f32;
+        let next = f64::from(scroll.clamp(0.0, limit));
+        if (next - self.preview.notebook.scroll).abs() > 0.01 {
+            self.preview.notebook.scroll = next;
+            self.request_redraw();
+        }
     }
 
     /// 对正在编辑的单元格执行键位表里的编辑命令 `action`；返回是否已处理。
@@ -2591,7 +2710,7 @@ impl App {
         let key = event.key;
         let shift = self.pointer.modifiers.shift_key();
 
-        // 解释器列表打开时，上下选择，回车确定，Esc 关闭。
+        // 解释器列表打开时，上下选择，回车确定，Esc 关闭；其他键只关闭列表，不再落到单元格操作。
         if let Some(selected) = self.preview.notebook.kernel.picker {
             let count = self.preview.notebook.kernel.runtimes.len();
             match key {
@@ -2617,6 +2736,7 @@ impl App {
                 _ => {
                     self.preview.notebook.kernel.picker = None;
                     self.request_redraw();
+                    return true;
                 }
             }
         }
@@ -2727,6 +2847,9 @@ impl App {
                     }
                 }
                 self.notebook_after_edit(changed);
+                if !changed {
+                    self.notebook_ensure_caret_visible();
+                }
                 return true;
             }
             let mut changed = false;
@@ -2802,6 +2925,7 @@ impl App {
             } else if changed {
                 self.notebook_after_edit(true);
             } else {
+                self.notebook_ensure_caret_visible();
                 self.request_redraw();
             }
             return true;

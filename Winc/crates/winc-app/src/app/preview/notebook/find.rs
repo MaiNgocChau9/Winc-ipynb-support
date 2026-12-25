@@ -43,7 +43,7 @@ impl FindPartFilter {
         }
     }
 
-    fn includes(self, part: MatchPart) -> bool {
+    pub(crate) fn includes(self, part: MatchPart) -> bool {
         match self {
             Self::All => true,
             Self::Source => part == MatchPart::Source,
@@ -742,9 +742,23 @@ impl App {
     }
 
     /// 替换所有单元格里的全部匹配：克隆笔记本并只调用一次 `rewrite_notebook`，记作一步撤销。
+    ///
+    /// 只替换源码匹配：部分过滤器为渲染后的 Markdown 或输出时源码匹配不在结果里，
+    /// 与“替换当前”一致，不去改源码。
     pub(crate) fn notebook_replace_all(&mut self) {
         let query = self.bars.search.query.clone();
         if query.is_empty() {
+            return;
+        }
+        if !self
+            .preview
+            .notebook
+            .find
+            .part_filter()
+            .includes(MatchPart::Source)
+        {
+            self.flash(t!("editor-replace-none"));
+            self.request_redraw();
             return;
         }
         let matcher = match TextSearch::new(
