@@ -33,14 +33,20 @@ impl App {
                     self.ime.preedit.clear();
                 } else {
                     // 尚未在预览上点击就开始组字时，预览同样显示光标和组字文字。
-                    if !text.is_empty() && self.focus == Focus::Editor && self.markdown_live() {
+                    if !text.is_empty()
+                        && self.focus == Focus::Editor
+                        && self.preview.notebook.edit.is_none()
+                        && self.markdown_live()
+                    {
                         self.start_live_editing();
                     }
                     let starting = self.ime.preedit.is_empty() && !text.is_empty();
                     self.ime.preedit = text;
                     self.ime.field_preedit.clear();
                     // 全选后光标可能在文末，首帧就要让组字起点和候选窗可见。
-                    if starting
+                    if starting && self.preview.notebook.edit.is_some() {
+                        self.notebook_ensure_caret_visible();
+                    } else if starting
                         && let Some(doc) = self.editor.active()
                         && let Some(sel) = self.preedit_selection(doc)
                     {
@@ -121,6 +127,7 @@ impl App {
         match self.focus {
             Focus::SearchDialog | Focus::SearchMask if self.search_dialog_normal() => false,
             Focus::Terminal => self.terminal.tab().is_some_and(|t| t.ended.is_none()),
+            Focus::Editor if self.preview.notebook.edit.is_some() => true,
             Focus::Editor
                 if self
                     .vim_mode()

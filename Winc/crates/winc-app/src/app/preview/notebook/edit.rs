@@ -564,14 +564,11 @@ impl CellEdit {
                 changed = true;
             }
             let (anchor, caret) = if empty {
-                // 按字符数把光标位置映射到新文字，避免大小写转换改变字节长度后落在字符中间。
-                let rel = sel.caret.saturating_sub(from);
-                let chars = self.text[from..from + rel.min(old.len())].chars().count();
-                let rel = new
-                    .char_indices()
-                    .nth(chars)
-                    .map(|(i, _)| i)
-                    .unwrap_or(new.len());
+                // Chuyển prefix thay vì đếm ký tự: `İ` có thể thành `i` + combining
+                // dot, còn `ß` thành `SS`. Caret phải nằm sau toàn bộ grapheme đã đổi.
+                let rel = boundary(old, sel.caret.saturating_sub(from).min(old.len()));
+                let mapped = case.apply(&old[..rel]);
+                let rel = boundary(&new, mapped.len().min(new.len()));
                 (rel, rel)
             } else if sel.anchor <= sel.caret {
                 (0, new.len())
@@ -967,38 +964,44 @@ impl CellEdit {
         true
     }
 
-    /// 光标所在的行和列（从 0 起，列按字符计）。
+    /// 光标所在的行和列（从 0 起，列按字符计，不计算 CRLF 中的 `\r`）。
     pub(crate) fn line_col(&self, at: usize) -> (usize, usize) {
         let at = boundary(&self.text, at);
         let before = &self.text[..at];
         let line = before.matches('\n').count();
         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-        (line, self.text[line_start..at].chars().count())
+        // Caret nằm trong bộ `\r\n` được coi là ở cuối dòng, không phải một cột
+        // ảo của ký tự `\r`.
+        let line_end = self.line_end(line).max(line_start).min(self.text.len());
+        let visible_at = at.clamp(line_start, line_end);
+        (line, self.text[line_start..visible_at].chars().count())
     }
 
     /// 第 `line` 行第 `col` 个字符处的字节偏移；列超出这一行的长度时停在行尾。
     pub(crate) fn offset(&self, line: usize, col: usize) -> usize {
         let mut start = 0;
-        let mut current = 0;
-        for (index, c) in self.text.char_indices() {
-            if current == line {
-                start = index;
-                break;
-            }
-            if c == '\n' {
-                current += 1;
-                start = index + 1;
-            }
+        for _ in 0..line {
+            let Some(relative) = self.text[start..].find('\n') else {
+                return self.text.len();
+            };
+            start += relative + 1;
         }
-        if current < line {
-            return self.text.len();
-        }
-        for (seen, (index, c)) in self.text[start..].char_indices().enumerate() {
-            if seen == col || c == '\n' {
+        let newline = self.text[start..]
+            .find('\n')
+            .map_or(self.text.len(), |i| start + i);
+        let end = if newline > start && self.text.as_bytes()[newline - 1] == b'\r' {
+            newline - 1
+        } else {
+            newline
+        };
+        let mut seen = 0;
+        for (index, _) in self.text[start..end].char_indices() {
+            if seen == col {
                 return start + index;
             }
+            seen += 1;
         }
-        self.text.len()
+        end
     }
 
     /// 光标所在行的长度（字符数，不含换行）。
@@ -1009,12 +1012,17 @@ impl CellEdit {
         self.text[start..end].chars().count()
     }
 
-    /// 第 `line` 行末尾（换行符之前）的字节偏移。
+    /// 第 `line` 行末尾（CRLF thì trước `\r`, LF thì trước `\n`）的字节偏移。
     pub(crate) fn line_end(&self, line: usize) -> usize {
         let start = self.offset(line, 0);
-        self.text[start..]
-            .find('\n')
-            .map_or(self.text.len(), |i| start + i)
+        self.text[start..].find('\n').map_or(self.text.len(), |i| {
+            let end = start + i;
+            if end > start && self.text.as_bytes()[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            }
+        })
     }
 
     /// 选区 `sel` 覆盖的第一行和最后一行（从 0 起，含最后一行）。
@@ -2721,6 +2729,8 @@ impl CellEdit {
     fn newline_insert(&self, at: usize, indent: usize, smart: bool) -> String {
         let (line, col) = self.line_col(at);
         let start = self.offset(line, 0);
+        let end = self.line_end(line);
+        let at = at.clamp(start, end);
         let leading: String = self.text[start..at]
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -2732,7 +2742,22 @@ impl CellEdit {
                 pad.push_str(&" ".repeat(indent.max(1)));
             }
         }
-        format!("\n{pad}")
+        // Giữ kiểu xuống dòng của dòng hiện tại; với dòng cuối không có
+        // newline thì dùng kiểu xuất hiện đầu tiên trong cell.
+        let ending = if self.text[end..].starts_with("\r\n") {
+            "\r\n"
+        } else if self.text[end..].starts_with('\n') {
+            "\n"
+        } else {
+            self.text.find('\n').map_or("\n", |i| {
+                if i > 0 && self.text.as_bytes()[i - 1] == b'\r' {
+                    "\r\n"
+                } else {
+                    "\n"
+                }
+            })
+        };
+        format!("{ending}{pad}")
     }
 
     /// 在光标处换行，保持当前行的缩进；`smart` 为真时在 `:` 之后多缩进一级。
@@ -2988,6 +3013,27 @@ mod tests {
         e.newline(4, true);
         assert_eq!(e.text, "    if x:\n        ");
         assert_eq!(e.caret, e.text.len());
+    }
+
+    #[test]
+    fn crlf_lines_keep_columns_and_newline_style() {
+        let mut e = edit("a = 1\r\nb = 2\r\n");
+        let first_end = e.line_end(0);
+        assert_eq!(first_end, 5);
+        assert_eq!(e.line_col(first_end), (0, 5));
+        assert_eq!(e.offset(0, 99), first_end);
+        assert_eq!(&e.text[first_end..first_end + 2], "\r\n");
+
+        e.move_to(first_end, false);
+        e.newline(4, false);
+        assert_eq!(e.text, "a = 1\r\n\r\nb = 2\r\n");
+        assert_eq!(e.line_col(e.caret), (1, 0));
+        assert_eq!(e.offset(1, 0), first_end + 2);
+
+        let second_start = e.offset(2, 0);
+        assert_eq!(&e.text[second_start..second_start + 5], "b = 2");
+        assert_eq!(e.line_col(second_start + 5), (2, 5));
+        assert_eq!(e.line_end(2), second_start + 5);
     }
 
     #[test]
@@ -3510,6 +3556,25 @@ mod tests {
         assert!(e.caret <= e.text.len());
         assert!(e.text.is_char_boundary(e.caret));
         assert!(e.text.is_char_boundary(e.anchor));
+    }
+
+    #[test]
+    fn change_case_keeps_caret_after_complete_grapheme() {
+        let mut e = edit("İ");
+        e.move_to(e.text.len(), false);
+        e.change_case(Case::Lower);
+        assert_eq!(e.text, "i\u{307}");
+        assert_eq!(e.caret, e.text.len());
+        e.insert_typed("!");
+        assert_eq!(e.text, "i\u{307}!");
+
+        let mut e = edit("ß");
+        e.move_to(e.text.len(), false);
+        e.change_case(Case::Upper);
+        assert_eq!(e.text, "SS");
+        assert_eq!(e.caret, 2);
+        e.insert_typed("!");
+        assert_eq!(e.text, "SS!");
     }
 
     #[test]

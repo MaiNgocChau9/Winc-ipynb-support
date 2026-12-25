@@ -427,7 +427,9 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
    animation bên dưới và kiểm tra chi phí reflow mỗi frame.
 5. Không decode lại ảnh / SVG / HTML output nặng mỗi frame. `app.preview.notebook.images`
    giữ bitmap đã raster theo kích thước; chỉ clear khi đổi tài liệu/`Arc<Notebook>` hoặc
-   `live_version` (output thay đổi), **không** clear khi chỉ đổi width/font/style.
+   `output_version` (kernel/output thay đổi), **không** clear khi chỉ đổi width/font/style
+   hoặc source edit. `live_version` còn dùng cho source edit nên không được dùng trực tiếp
+   để invalidate ảnh/`output_scroll`.
 6. Trong `draw_cache`, chiều rộng và vị trí vẽ lấy từ `cache.width`, `cache.gutter`,
    `cache.content_left` của lần dựng mới (không giữ cache cũ qua animation).
 
@@ -653,3 +655,59 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
   khớp `running.id` để output cũ không gắn vào ô mới. Test `output_events_keep_execution_id`.
   `cargo fmt --all`; `cargo test --locked -p winc-app --lib notebook` → **51/51 pass**.
   Chưa kiểm chứng GUI và chưa chạy kernel Python thật.
+- 2026-12-25 (NB-021 — Undo/Redo khi đang chạy):
+  `notebook_undo` giờ lưu snapshot notebook trước khi đổi văn bản, parse snapshot sau khi kernel
+  có running/queue, rồi ánh xạ `running.cell` và hàng đợi; ưu tiên cell `id`, với file cũ chỉ
+  nhận khớp nội dung duy nhất và bỏ theo dõi khi mơ hồ thay vì đoán. Thêm test
+  `notebook_undo_redo_keep_kernel_cell_indices_in_sync` cho insert + move, undo + redo.
+  Test riêng thất bại trước sửa (`Some(3)` thay vì `Some(2)`), sau sửa pass;
+  `cargo fmt --all`; `cargo test --locked -p winc-app --lib notebook` → **52/52 pass**.
+  Chưa kiểm chứng GUI và chưa chạy kernel Python thật; chưa commit/push.
+- 2026-12-25 (NB-022…NB-024 — hoàn tất các sửa trước):
+  rapid undo/redo dùng snapshot tươi; `ensure_caret_visible` không cuộn cộng dồn khi gọi lặp;
+  draw dùng `mem::take` cho queue và `digits` thay vì tạo chuỗi số dòng. Các test tương ứng
+  `notebook_rapid_undo_redo_uses_fresh_kernel_snapshot`, `notebook_edit_scrolls_caret_into_view`,
+  `notebook_draw_preserves_kernel_queue` đều pass.
+- 2026-12-25 (NB-025…NB-030 — rà cache/kernel/UX):
+  tách `output_version` khỏi source-only `live_version` để invalidate ảnh đúng; khóa ảnh dùng
+  chỉ số output gốc; ensure caret sau reflow; giữ delta wheel dư; không lấy mất queue request
+  khi chưa có client; undo idle luôn cập nhật parsed snapshot. Thêm các test NB-025…NB-030
+  trong `app/snapshot/notebook.rs`; `cargo fmt --all` pass;
+  `cargo test --locked -p winc-app --lib notebook` → **59/59 pass**.
+  `cargo build --locked -p winc` pass sau khi đóng `winc.exe` theo yêu cầu để giải phóng
+  `target/debug/winc.exe`. Full lib: **463 pass, 1 fail, 6 ignored**; fail là timeout
+  `deeply_nested_documents_lay_out_and_paint` khi chạy song song, test chạy riêng đã pass.
+  GUI smoke (instance/config tạm): paste 40 dòng rồi caret ở dòng 60 vẫn visible sau reflow;
+  undo khi kernel idle đã bỏ paste; ảnh output của ô khác vẫn hiển thị. Kernel thật chưa chạy
+  được vì Python thiếu `jupyter_client`; redo và wheel output chưa xác nhận GUI. Đã đóng Winc
+  và dọn toàn bộ file tạm; chưa đo FPS release, chưa commit/push.
+- 2026-12-25 (NB-031…NB-034 — rà correctness còn mở): sửa CRLF trong line bounds/caret và
+  giữ kiểu newline khi Enter; ánh xạ caret sau đổi case theo prefix để không nằm giữa grapheme;
+  remap collapse/expand, hidden lines, selection/focus/output scroll khi undo/redo; bật IME cho
+  notebook cell và vẽ preedit/candidate area. Thêm 4 regression test;
+  `cargo test --locked -p winc-app --lib notebook` → **63/63 pass**. `cargo fmt --all` sẽ chạy
+  lại cuối phiên.
+  Đã xác nhận Python 3.11 có `jupyter_client 8.7.0` + `ipykernel 7.1.0` ở user site-packages;
+  venv tạm/PYTHONPATH import được khi dùng isolated APPDATA. `cargo fmt --all` pass và notebook
+  test chạy lại sau fmt → **63/63 pass**. GUI kernel thật: helper trả `ready → stream → done`;
+  GUI `print('kernel-ok')` hiển thị output và `[1]`; redo bằng `Ctrl+Shift+Z` pass (preset đang
+  dùng `Ctrl+Y` là DeleteLine); xóa cell đang sleep rồi chạy cell mới chỉ hiển thị `new`, không
+  có output cũ. Chưa kiểm tra IME GUI/CRLF/Unicode, chưa đo FPS release; full lib single-threaded
+  → **468 pass, 0 fail, 6 ignored**. `cargo build --locked -p winc` pass (17.07s); chưa commit/push.
+- 2026-12-25 (NB-035…NB-037 — queue/cache/click output): `notebook_queue_run_all` dùng HashSet
+  một lần thay vì quét queue cho từng cell; `cache_pixels_in` trừ entry cũ, từ chối ảnh quá limit;
+  click output code/raw chỉ chọn cell thay vì vào edit. Thêm 4 regression test; `cargo fmt --all`
+  pass và notebook test sau fmt → **67/67 pass**. Đã revert ý định đổi draw queue sang HashSet
+  mỗi frame để tránh allocation; cần đo release riêng. Full lib single-threaded → **472 pass, 0 fail,
+  6 ignored**. `cargo build --locked -p winc` pass (51.05s); chưa commit/push.
+- 2026-12-25 (kiểm chứng GUI + đo release NB-021…NB-037): `cargo build --release --locked -p winc`
+  thành công 15m14s. Bench release 300 frame: ASL_Model lần 1 p50 2.60/p95 3.39/max 16.61 ms,
+  lần 2 p50 2.53/p95 3.47/max 15.92 ms; train_minimal p50 2.16/p95 3.10/max 19.93 ms (một frame
+  max vượt 16.67 ms, p95 dưới ngưỡng). GUI release cửa sổ: kernel Python 3.11 thật hiện
+  `kernel-ok` `[1]`; paste 40 dòng caret visible; Ctrl+Z/Ctrl+Shift+Z undo/redo đúng; Enter+save
+  giữ CRLF; Unicode `Xin chào 🌍` đúng trong GUI và JSON; wheel output 200 dòng cuộn xuống/up đúng.
+  RAM idle 30.28 MB WorkingSet / 10.05 MB Private / 358 handles; khi cuộn liên tục dao động
+  33.3–39.6 / 11.32–17.09 MB rồi về baseline, không tăng dần. Chưa xác nhận IME candidate window,
+  Clear Outputs khi cell đang chạy và wheel runtime picker (wheel không đổi hiển thị). `WINC_FRAME_LOG=1`
+  GUI thường không có log được capture; FPS kết luận từ bench release. Đã cập nhật
+  `docs/notebook-bugfix-log.md`; chưa commit/push.

@@ -244,6 +244,7 @@ fn notebook_edit_scrolls_caret_into_view() {
     let dir = search_folder("notebook-caret-scroll");
     let path = dir.join("demo.ipynb");
     let source: String = (0..120).map(|i| format!("value_{i} = {i}\n")).collect();
+    let caret = source.len() / 2;
     let escaped = source.replace('\n', "\\n");
     let json = format!(
         "{{\"cells\": [{{\"cell_type\": \"code\", \"execution_count\": null, \"metadata\": {{}}, \"outputs\": [], \"source\": \"{escaped}\"}}], \"metadata\": {{}}, \"nbformat\": 4, \"nbformat_minor\": 5}}"
@@ -255,10 +256,16 @@ fn notebook_edit_scrolls_caret_into_view() {
     assert_eq!(app.preview.notebook.scroll, 0.0);
 
     // 光标在长单元格末尾：进入编辑后应滚动到光标处。
-    app.preview.notebook.edit = Some(CellEdit::new(0, source.clone(), source.len()));
+    app.preview.notebook.edit = Some(CellEdit::new(0, source.clone(), caret));
     paint(&mut app);
     app.notebook_ensure_caret_visible();
     assert!(app.preview.notebook.scroll > 0.0);
+    let scrolled_once = app.preview.notebook.scroll;
+    app.notebook_ensure_caret_visible();
+    assert_eq!(
+        app.preview.notebook.scroll, scrolled_once,
+        "lặp ensure không được cuộn thêm với geometry cũ"
+    );
     paint(&mut app);
     let content = app.preview.notebook.layout.content;
     let slot = app
@@ -271,16 +278,57 @@ fn notebook_edit_scrolls_caret_into_view() {
         .copied()
         .unwrap();
     let line_h = app.preview.notebook.layout.line_height;
-    let (line, _) = app
-        .preview
-        .notebook
-        .edit
-        .as_ref()
-        .unwrap()
-        .line_col(source.len());
+    let (line, _) = app.preview.notebook.edit.as_ref().unwrap().line_col(caret);
     let top = slot.text.1 + line as f32 * line_h;
     let bottom = top + line_h;
     assert!(top >= content.y && bottom <= content.bottom());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_caret_visible_after_multi_line_insert_rebuilds_layout() {
+    use crate::app::preview::notebook::edit::CellEdit;
+
+    let dir = search_folder("notebook-caret-after-reflow");
+    let path = dir.join("demo.ipynb");
+    let json = r##"{
+ "cells": [
+  {"cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": "x = 1"}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}"##;
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.preview.notebook.edit = Some(CellEdit::new(0, "x = 1".to_owned(), 5));
+    paint_once(&mut app);
+    assert_eq!(app.preview.notebook.layout.max_scroll, 0.0);
+
+    let inserted: String = (0..120).map(|i| format!("\nvalue_{i} = {i}")).collect();
+    assert!(app.notebook_insert_text(&inserted));
+    // Reflow xong mới có max_scroll đúng; frame tiếp theo phải giữ caret trong vùng nhìn.
+    paint_once(&mut app);
+    paint_once(&mut app);
+
+    let content = app.preview.notebook.layout.content;
+    let slot = app
+        .preview
+        .notebook
+        .layout
+        .cells
+        .iter()
+        .find(|slot| slot.cell == 0)
+        .copied()
+        .unwrap();
+    let line_h = app.preview.notebook.layout.line_height;
+    let edit = app.preview.notebook.edit.as_ref().unwrap();
+    let (line, _) = edit.line_col(edit.caret);
+    let top = slot.text.1 + line as f32 * line_h;
+    assert!(
+        top >= content.y && top + line_h <= content.bottom(),
+        "con trỏ phải nằm trong vùng nhìn sau khi reflow: top={top}, content={content:?}"
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -977,6 +1025,50 @@ fn notebook_clipped_output_scrolls_with_wheel_and_drag() {
         bar.max_scroll
     );
 
+    // output 只移动 5 px 后到达下边界，剩余 15 px 必须交给整个 notebook。
+    let output_max = bar.max_scroll;
+    assert!(output_max > 5.0);
+    app.preview
+        .notebook
+        .output_scroll
+        .insert(bar.cell, output_max - 5.0);
+    app.preview.notebook.layout.max_scroll = 100.0;
+    app.preview.notebook.scroll = 0.0;
+    app.on_mouse_move(bar.body.x + bar.body.w / 2.0, bar.body.y + bar.body.h / 2.0);
+    app.scroll_notebook(0.0, -20.0);
+    assert_eq!(
+        app.preview.notebook.output_scroll.get(&bar.cell).copied(),
+        Some(output_max)
+    );
+    assert!(
+        (app.preview.notebook.scroll - 15.0).abs() < 0.01,
+        "剩余 delta 应滚 notebook，实际 scroll={}",
+        app.preview.notebook.scroll
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_ime_takes_text_and_commits_to_cell() {
+    use crate::app::preview::notebook::edit::CellEdit;
+    use winit::event::Ime;
+
+    let dir = search_folder("notebook-ime");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.focus = crate::app::Focus::Editor;
+    app.preview.notebook.edit = Some(CellEdit::new(1, "ab".to_owned(), 1));
+
+    assert!(app.takes_text(), "đang sửa cell phải nhận IME");
+    app.on_ime(Ime::Preedit("あ".to_owned(), Some((0, 3))));
+    assert_eq!(app.ime.preedit, "あ");
+    app.on_ime(Ime::Commit("あ".to_owned()));
+    assert_eq!(app.preview.notebook.edit.as_ref().unwrap().text, "aあb");
+    assert!(app.ime.preedit.is_empty());
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1132,6 +1224,419 @@ fn notebook_cell_edits_keep_kernel_cell_indices_in_sync() {
     app.pointer.modifiers = ModifiersState::empty();
     assert_eq!(running_cell(&app), Some(0));
     assert_eq!(queue(&app), vec![1]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_undo_redo_keep_kernel_cell_indices_in_sync() {
+    use crate::app::preview::notebook::RunningCell;
+    use std::collections::VecDeque;
+    use winit::keyboard::{ModifiersState, NamedKey};
+
+    let dir = search_folder("notebook-kernel-undo-redo");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    let running_cell = |app: &App| {
+        app.preview
+            .notebook
+            .kernel
+            .running
+            .as_ref()
+            .map(|running| running.cell)
+    };
+    let queue = |app: &App| {
+        app.preview
+            .notebook
+            .kernel
+            .queue
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+
+    app.preview.notebook.kernel.running = Some(RunningCell {
+        cell: 2,
+        id: 7,
+        outputs: Vec::new(),
+        count: None,
+    });
+    app.preview.notebook.kernel.queue = VecDeque::from([1]);
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+
+    // Insert below cell 1, then undo/redo the whole-notebook edit.
+    assert!(command_char(&mut app, "b", false));
+    app.notebook_commit_edit();
+    assert_eq!(running_cell(&app), Some(3));
+    assert!(command_char(&mut app, "z", true));
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 3);
+    assert_eq!(running_cell(&app), Some(2));
+    assert_eq!(queue(&app), vec![1]);
+
+    assert!(command_char(&mut app, "y", true));
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 4);
+    assert_eq!(running_cell(&app), Some(3));
+    assert_eq!(queue(&app), vec![1]);
+
+    // Moving a cell must remap in both directions as well.
+    app.preview.notebook.kernel.running = Some(RunningCell {
+        cell: 1,
+        id: 8,
+        outputs: Vec::new(),
+        count: None,
+    });
+    app.preview.notebook.kernel.queue = VecDeque::from([0]);
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+    app.pointer.modifiers = ModifiersState::ALT;
+    assert!(command_named(&mut app, NamedKey::ArrowUp, false));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(running_cell(&app), Some(0));
+    assert_eq!(queue(&app), vec![1]);
+
+    assert!(command_char(&mut app, "z", true));
+    app.wait_for_notebooks();
+    assert_eq!(running_cell(&app), Some(1));
+    assert_eq!(queue(&app), vec![0]);
+
+    assert!(command_char(&mut app, "y", true));
+    app.wait_for_notebooks();
+    assert_eq!(running_cell(&app), Some(0));
+    assert_eq!(queue(&app), vec![1]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_undo_redo_remaps_cell_ui_state() {
+    let dir = search_folder("notebook-undo-redo-cell-ui");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+    assert!(command_char(&mut app, "b", false));
+    app.notebook_commit_edit();
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 4);
+
+    // Gắn state vào ô vừa bị đẩy từ 2 lên 3 sau khi insert.
+    let state = &mut app.preview.notebook;
+    state.outputs_collapsed = [3].into_iter().collect();
+    state.outputs_expanded = [3].into_iter().collect();
+    state.hidden_line_numbers = [3].into_iter().collect();
+    state.output_scroll = [(3, 42.0)].into_iter().collect();
+    state.output_drag_cell = Some(3);
+    state.selected = vec![3];
+    state.focus = Some(3);
+    state.selection_anchor = Some(3);
+
+    assert!(command_char(&mut app, "z", true));
+    let state = &app.preview.notebook;
+    assert!(state.outputs_collapsed.contains(&2));
+    assert!(state.outputs_expanded.contains(&2));
+    assert!(state.hidden_line_numbers.contains(&2));
+    assert_eq!(state.output_scroll.get(&2), Some(&42.0));
+    assert_eq!(state.output_drag_cell, Some(2));
+    assert_eq!(state.selected, vec![2]);
+    assert_eq!(state.focus, Some(2));
+    assert_eq!(state.selection_anchor, Some(2));
+
+    assert!(command_char(&mut app, "y", true));
+    let state = &app.preview.notebook;
+    assert!(state.outputs_collapsed.contains(&3));
+    assert!(state.outputs_expanded.contains(&3));
+    assert!(state.hidden_line_numbers.contains(&3));
+    assert_eq!(state.output_scroll.get(&3), Some(&42.0));
+    assert_eq!(state.output_drag_cell, Some(3));
+    assert_eq!(state.selected, vec![3]);
+    assert_eq!(state.focus, Some(3));
+    assert_eq!(state.selection_anchor, Some(3));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_idle_undo_refreshes_snapshot_without_waiting() {
+    let dir = search_folder("notebook-idle-undo-snapshot");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+    assert!(command_char(&mut app, "b", false));
+    app.notebook_commit_edit();
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 4);
+
+    // Kernel idle không được bỏ qua việc cập nhật parsed snapshot.
+    app.preview.notebook.kernel.running = None;
+    app.preview.notebook.kernel.queue.clear();
+    assert!(command_char(&mut app, "z", true));
+    assert_eq!(
+        sources(&app).len(),
+        3,
+        "undo xong phải dùng snapshot mới ngay, không chạy cell cũ"
+    );
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 3);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_rapid_undo_redo_uses_fresh_kernel_snapshot() {
+    use crate::app::preview::notebook::RunningCell;
+    use std::collections::VecDeque;
+
+    let dir = search_folder("notebook-kernel-rapid-undo-redo");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    let running_cell = |app: &App| {
+        app.preview
+            .notebook
+            .kernel
+            .running
+            .as_ref()
+            .map(|running| running.cell)
+    };
+    let queue = |app: &App| {
+        app.preview
+            .notebook
+            .kernel
+            .queue
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+
+    app.preview.notebook.kernel.running = Some(RunningCell {
+        cell: 2,
+        id: 7,
+        outputs: Vec::new(),
+        count: None,
+    });
+    app.preview.notebook.kernel.queue = VecDeque::from([1]);
+    app.preview.notebook.focus = Some(1);
+    app.preview.notebook.selected = vec![1];
+    assert!(command_char(&mut app, "b", false));
+    app.notebook_commit_edit();
+    assert_eq!(running_cell(&app), Some(3));
+
+    // Không chờ parse nền giữa hai lệnh: redo phải dựa trên trạng thái vừa undo.
+    assert!(command_char(&mut app, "z", true));
+    assert_eq!(running_cell(&app), Some(2));
+    assert_eq!(queue(&app), vec![1]);
+    assert!(command_char(&mut app, "y", true));
+    assert_eq!(running_cell(&app), Some(3));
+    assert_eq!(queue(&app), vec![1]);
+    app.wait_for_notebooks();
+    assert_eq!(sources(&app).len(), 4);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_pump_preserves_queue_without_kernel_client() {
+    use std::collections::VecDeque;
+
+    let dir = search_folder("notebook-pump-queue");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.preview.notebook.kernel.client = None;
+    app.preview.notebook.kernel.running = None;
+    app.preview.notebook.kernel.queue = VecDeque::from([1, 2]);
+
+    app.notebook_pump();
+    assert_eq!(
+        app.preview
+            .notebook
+            .kernel
+            .queue
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "chưa có client thì không được lấy mất request khỏi hàng đợi"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_draw_preserves_kernel_queue() {
+    use std::collections::VecDeque;
+
+    let dir = search_folder("notebook-draw-kernel-queue");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    app.preview.notebook.kernel.queue = VecDeque::from([1, 2]);
+
+    paint(&mut app);
+    paint(&mut app);
+    assert_eq!(
+        app.preview
+            .notebook
+            .kernel
+            .queue
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_image_cache_invalidates_only_for_output_version() {
+    use crate::app::preview::notebook::ImageKey;
+    use std::sync::Arc;
+    use winc_preview::image::Pixels;
+
+    let dir = search_folder("notebook-live-image-cache");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    let doc = app.editor.active().unwrap().id;
+    let key = ImageKey::Output {
+        doc,
+        cell: 0,
+        output: 0,
+        width: 1,
+        height: 1,
+    };
+    app.preview.notebook.images.insert(
+        key.clone(),
+        Arc::new(Pixels {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }),
+    );
+    app.preview.notebook.output_scroll.insert(0, 10.0);
+    let version = app.preview.notebook.output_version;
+    app.preview.notebook.output_version = version.wrapping_add(1);
+
+    // Chỉ output_version đổi, Arc<Notebook> và width không đổi.
+    paint_once(&mut app);
+    assert!(app.preview.notebook.images.is_empty());
+    assert!(app.preview.notebook.output_scroll.is_empty());
+
+    // Source edit chỉ tăng live_version: giữ ảnh và cuộn output của cell khác.
+    app.preview.notebook.images.insert(
+        key,
+        Arc::new(Pixels {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }),
+    );
+    app.preview.notebook.output_scroll.insert(0, 10.0);
+    let version = app.preview.notebook.live_version;
+    app.preview.notebook.live_version = version.wrapping_add(1);
+    paint_once(&mut app);
+    assert_eq!(app.preview.notebook.images.len(), 1);
+    assert_eq!(app.preview.notebook.output_scroll.get(&0), Some(&10.0));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_image_output_key_uses_original_index() {
+    use crate::app::preview::notebook::ImageKey;
+
+    let dir = search_folder("notebook-image-output-index");
+    let path = dir.join("demo.ipynb");
+    let json = r##"{
+ "cells": [
+  {"cell_type": "code", "execution_count": 1, "metadata": {}, "outputs": [
+   {"output_type": "stream", "name": "stdout", "text": [""]},
+   {"output_type": "display_data", "data": {"image/png": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}, "metadata": {}}
+  ], "source": ["display(1)"]}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}"##;
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint_once(&mut app);
+
+    let has_original = app
+        .preview
+        .notebook
+        .images
+        .keys()
+        .any(|key| matches!(key, ImageKey::Output { output, .. } if *output == 1));
+    let has_filtered = app
+        .preview
+        .notebook
+        .images
+        .keys()
+        .any(|key| matches!(key, ImageKey::Output { output, .. } if *output == 0));
+    assert!(has_original, "ảnh phải dùng chỉ số output gốc là 1");
+    assert!(
+        !has_filtered,
+        "không được dùng chỉ số sau khi lọc output rỗng"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notebook_output_click_does_not_enter_source_edit() {
+    let dir = search_folder("notebook-output-click");
+    let path = dir.join("demo.ipynb");
+    let json = r##"{
+ "cells": [
+  {"cell_type": "code", "execution_count": 1, "metadata": {}, "outputs": [
+   {"output_type": "stream", "name": "stdout", "text": ["old\n"]}
+  ], "source": ["print('old')"]}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}"##;
+    std::fs::write(&path, json).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint_once(&mut app);
+
+    let (x, y) = {
+        let layout = &app.preview.notebook.layout;
+        let slot = layout.cells.first().unwrap();
+        let point = (slot.text.0 + 5.0, slot.card.bottom() - 5.0);
+        assert!(slot.card.contains(point.0, point.1));
+        point
+    };
+    app.click_notebook(x, y, winit::event::MouseButton::Left);
+    assert!(
+        app.preview.notebook.edit.is_none(),
+        "click vào output không được vào edit source"
+    );
+    assert_eq!(app.preview.notebook.focus, Some(0));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

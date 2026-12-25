@@ -8,7 +8,7 @@
 //! 因此「保存」照常保存整个笔记本；代码格用选定的 Python 解释器启动内核（见 [`kernel`]）
 //! 执行，结果写回对应单元格的输出。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Arc, mpsc};
@@ -309,7 +309,12 @@ pub(crate) struct NotebookPreview {
     /// 执行代码用的内核。
     pub(crate) kernel: KernelSession,
     /// 正在执行的单元格的输出或状态变化时递增，使排版缓存重建。
+    /// 也用于 source edit，因此不能直接作为图片 invalidate 的版本。
     pub(crate) live_version: u64,
+    /// 仅当 kernel/output 或 notebook 重写可能改变输出时递增。
+    pub(crate) output_version: u64,
+    /// images/output_scroll 已按此 output_version invalidate。
+    pub(crate) images_output_version: u64,
     /// 输出被折叠的单元格。
     pub(crate) outputs_collapsed: std::collections::HashSet<usize>,
     /// 输出显示为完整内容（不做紧凑高度限制）的单元格。
@@ -345,6 +350,8 @@ impl Default for NotebookPreview {
             hidden_line_numbers: std::collections::HashSet::new(),
             kernel: KernelSession::default(),
             live_version: 0,
+            output_version: 0,
+            images_output_version: 0,
             outputs_collapsed: std::collections::HashSet::new(),
             outputs_expanded: std::collections::HashSet::new(),
             output_scroll: HashMap::new(),
@@ -527,6 +534,8 @@ pub(crate) struct CodeLine {
 
 /// 排好版的一条输出。
 pub(crate) struct LaidOutput {
+    /// 输出在原 cell 中的序号（先于过滤空输出）。
+    pub(crate) source_index: usize,
     /// 高度（逻辑像素）。
     pub(crate) height: f32,
     /// 文本或图片是否因超过上限被截断。
@@ -711,8 +720,7 @@ impl App {
                     ));
                     self.notebook_ensure_kernel();
                 }
-                self.preview.notebook.live_version =
-                    self.preview.notebook.live_version.wrapping_add(1);
+                self.notebook_bump_output_version();
                 self.flash(t!("preview-notebook-venv-created"));
             }
             Err(reason) => {
@@ -851,6 +859,7 @@ impl App {
                         && my <= bar.track.bottom())
             })
             .map(|bar| (bar.cell, bar.max_scroll));
+        let mut remaining = delta;
         if let Some((cell, max)) = target {
             let cur = self
                 .preview
@@ -860,17 +869,20 @@ impl App {
                 .copied()
                 .unwrap_or(0.0)
                 .clamp(0.0, max);
-            let next = (cur - delta).clamp(0.0, max);
-            // 滚到两端后把余下的滚动交给整个笔记本。
+            let next = (cur - remaining).clamp(0.0, max);
+            // output 滚到两端后，把没有用完的 delta 交给整个笔记本。
             if (next - cur).abs() > 0.01 {
                 self.preview.notebook.output_scroll.insert(cell, next);
+                remaining -= cur - next;
+            }
+            if remaining.abs() <= 0.01 {
                 self.request_redraw();
                 return;
             }
         }
         let max = self.preview.notebook.layout.max_scroll;
         self.preview.notebook.scroll =
-            (self.preview.notebook.scroll - f64::from(delta)).clamp(0.0, max);
+            (self.preview.notebook.scroll - f64::from(remaining)).clamp(0.0, max);
         self.request_redraw();
     }
 
@@ -883,6 +895,12 @@ impl App {
             .cloned()
     }
 
+    /// 记录 kernel/output 或 notebook 重写，同时刷新排版和图片 invalidate 版本。
+    fn notebook_bump_output_version(&mut self) {
+        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.preview.notebook.output_version = self.preview.notebook.output_version.wrapping_add(1);
+    }
+
     /// 把修改后的笔记本 `notebook` 写回当前文档的文字（撤销历史里记一次整体替换）。
     fn rewrite_notebook(&mut self, notebook: Notebook) -> bool {
         let Some(doc) = self.editor.active_mut() else {
@@ -891,7 +909,7 @@ impl App {
         if !doc.rewrite_notebook(notebook) {
             return false;
         }
-        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.notebook_bump_output_version();
         self.request_redraw();
         true
     }
@@ -1034,7 +1052,7 @@ impl App {
         self.preview.notebook.kernel.queue.clear();
         self.preview.notebook.kernel.status = KernelStatus::Off;
         self.preview.notebook.kernel.runtime = Some(runtime);
-        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.notebook_bump_output_version();
         // 选定解释器后立即启动内核，不必等第一次运行。
         self.notebook_ensure_kernel();
         self.request_redraw();
@@ -1113,24 +1131,28 @@ impl App {
     }
 
     /// 把排队的单元格交给内核执行；正在执行时只排队。
-    fn notebook_pump(&mut self) {
+    pub(in crate::app) fn notebook_pump(&mut self) {
         loop {
             if self.preview.notebook.kernel.running.is_some() {
                 return;
             }
-            let Some(cell) = self.preview.notebook.kernel.queue.pop_front() else {
+            let Some(cell) = self.preview.notebook.kernel.queue.front().copied() else {
                 return;
             };
             let Some(notebook) = self.active_notebook() else {
                 return;
             };
             let Some(source) = notebook.cells.get(cell).map(|c| c.source.clone()) else {
+                self.preview.notebook.kernel.queue.pop_front();
                 continue;
             };
             let Some(client) = self.preview.notebook.kernel.client.as_mut() else {
                 return;
             };
-            match client.execute(&source) {
+            let result = client.execute(&source);
+            // 只有在已有 notebook/client 后才移除 request；execute 失败仍按旧逻辑丢弃。
+            self.preview.notebook.kernel.queue.pop_front();
+            match result {
                 Some(id) => {
                     self.preview.notebook.kernel.running = Some(RunningCell {
                         cell,
@@ -1138,8 +1160,7 @@ impl App {
                         outputs: Vec::new(),
                         count: None,
                     });
-                    self.preview.notebook.live_version =
-                        self.preview.notebook.live_version.wrapping_add(1);
+                    self.notebook_bump_output_version();
                     self.request_redraw();
                     return;
                 }
@@ -1193,6 +1214,17 @@ impl App {
         self.request_redraw();
     }
 
+    /// Thêm các cell vào hàng đợi mà không quét lại queue cho từng cell.
+    fn notebook_queue_run_all(session: &mut KernelSession, cells: &[usize]) {
+        let running = session.running.as_ref().map(|running| running.cell);
+        let mut queued: HashSet<usize> = session.queue.iter().copied().collect();
+        for &cell in cells {
+            if running != Some(cell) && queued.insert(cell) {
+                session.queue.push_back(cell);
+            }
+        }
+    }
+
     /// 运行所有代码单元格。
     fn notebook_run_all(&mut self) {
         self.notebook_commit_edit();
@@ -1209,13 +1241,7 @@ impl App {
             .filter(|(_, cell)| cell.kind.is_code())
             .map(|(i, _)| i)
             .collect();
-        for cell in cells {
-            let session = &mut self.preview.notebook.kernel;
-            let already = session.running.as_ref().map(|r| r.cell) == Some(cell);
-            if !already && !session.queue.contains(&cell) {
-                session.queue.push_back(cell);
-            }
-        }
+        Self::notebook_queue_run_all(&mut self.preview.notebook.kernel, &cells);
         self.notebook_pump();
         self.request_redraw();
     }
@@ -1229,7 +1255,7 @@ impl App {
         self.preview.notebook.kernel.running = None;
         self.preview.notebook.kernel.queue.clear();
         self.preview.notebook.kernel.status = KernelStatus::Off;
-        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.notebook_bump_output_version();
         if self.preview.notebook.kernel.runtime.is_some() {
             self.notebook_ensure_kernel();
         }
@@ -1251,7 +1277,7 @@ impl App {
                 }
             }
         });
-        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.notebook_bump_output_version();
     }
 
     /// 开始编辑第 `cell` 格，光标放在 `caret`（字节偏移）处。
@@ -1765,6 +1791,141 @@ impl App {
         session.queue = queue;
     }
 
+    /// Ánh xạ chỉ số ô từ snapshot trước sang sau undo/redo. Ưu tiên `id`;
+    /// với ô không có `id`, chỉ nhận nội dung khớp duy nhất. Trường hợp mơ hồ
+    /// để `None` để không gắn output vào ô khác.
+    fn notebook_cell_map(before: &Notebook, after: &Notebook) -> Vec<Option<usize>> {
+        if before.cells == after.cells {
+            return (0..before.cells.len()).map(Some).collect();
+        }
+
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_source: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (index, cell) in after.cells.iter().enumerate() {
+            if let Some(id) = cell.id.as_deref() {
+                by_id.entry(id).or_default().push(index);
+            }
+            by_source
+                .entry((cell.kind.as_str(), cell.source.as_str()))
+                .or_default()
+                .push(index);
+        }
+
+        let mut map = vec![None; before.cells.len()];
+        let mut used = vec![false; after.cells.len()];
+        let mut reordered = false;
+        let mut ambiguous = false;
+
+        // Notebook format 4.5 có id ổn định ngay cả khi source/output đổi.
+        for (old_index, old) in before.cells.iter().enumerate() {
+            let Some(id) = old.id.as_deref() else {
+                continue;
+            };
+            let Some(candidates) = by_id.get(id) else {
+                continue;
+            };
+            if candidates.len() == 1 {
+                let new_index = candidates[0];
+                if used[new_index] {
+                    ambiguous = true;
+                } else {
+                    map[old_index] = Some(new_index);
+                    used[new_index] = true;
+                    reordered |= new_index != old_index;
+                }
+            } else if !candidates.is_empty() {
+                ambiguous = true;
+            }
+        }
+
+        // Với file cũ không có id, so khớp cả ô để tránh nhầm các ô cùng source.
+        for (old_index, old) in before.cells.iter().enumerate() {
+            if old.id.is_some() || map[old_index].is_some() {
+                continue;
+            }
+            let key = (old.kind.as_str(), old.source.as_str());
+            let Some(candidates) = by_source.get(&key) else {
+                continue;
+            };
+            let mut matches = candidates
+                .iter()
+                .copied()
+                .filter(|&new_index| after.cells[new_index] == *old);
+            let Some(new_index) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some() || used[new_index] {
+                ambiguous = true;
+                continue;
+            }
+            map[old_index] = Some(new_index);
+            used[new_index] = true;
+            reordered |= new_index != old_index;
+        }
+
+        // Sửa source/kind trong cùng số ô không làm đổi vị trí. Nếu đã có ô
+        // bị di chuyển hoặc khớp mơ hồ thì không suy diễn tiếp để an toàn.
+        if before.cells.len() == after.cells.len() && !reordered && !ambiguous {
+            for (old_index, old) in before.cells.iter().enumerate() {
+                if old.id.is_some() || map[old_index].is_some() || used[old_index] {
+                    continue;
+                }
+                map[old_index] = Some(old_index);
+                used[old_index] = true;
+            }
+        }
+        map
+    }
+
+    /// Ánh xạ mọi state UI gắn với số ô sau undo/redo. Ô bị xoá hoặc
+    /// ánh xạ mơ hồ sẽ bỏ state thay vì giữ một chỉ số cũ có thể trỏ sang ô khác.
+    fn notebook_remap_cell_ui_for_snapshot(&mut self, map: &[Option<usize>]) {
+        fn remap(map: &[Option<usize>], cell: usize) -> Option<usize> {
+            map.get(cell).copied().flatten()
+        }
+
+        let state = &mut self.preview.notebook;
+        state.outputs_collapsed = std::mem::take(&mut state.outputs_collapsed)
+            .into_iter()
+            .filter_map(|cell| remap(map, cell))
+            .collect();
+        state.outputs_expanded = std::mem::take(&mut state.outputs_expanded)
+            .into_iter()
+            .filter_map(|cell| remap(map, cell))
+            .collect();
+        state.hidden_line_numbers = std::mem::take(&mut state.hidden_line_numbers)
+            .into_iter()
+            .filter_map(|cell| remap(map, cell))
+            .collect();
+        state.output_scroll = std::mem::take(&mut state.output_scroll)
+            .into_iter()
+            .filter_map(|(cell, scroll)| remap(map, cell).map(|cell| (cell, scroll)))
+            .collect();
+        state.selected = std::mem::take(&mut state.selected)
+            .into_iter()
+            .filter_map(|cell| remap(map, cell))
+            .collect();
+        state.selected.sort_unstable();
+        state.selected.dedup();
+        state.focus = state.focus.and_then(|cell| remap(map, cell));
+        state.selection_anchor = state.selection_anchor.and_then(|cell| remap(map, cell));
+        state.output_drag_cell = state.output_drag_cell.and_then(|cell| remap(map, cell));
+        state.output_menu = state.output_menu.and_then(|cell| remap(map, cell));
+    }
+
+    /// Cập nhật kernel và UI sau khi undo/redo đã đổi danh sách ô.
+    fn notebook_remap_kernel_cells_for_snapshot(&mut self, before: &Notebook, after: &Notebook) {
+        let map = Self::notebook_cell_map(before, after);
+        self.notebook_remap_kernel_cells(|cell| {
+            let old = before.cells.get(cell)?;
+            let new = map.get(cell).copied().flatten()?;
+            let target = after.cells.get(new)?;
+            (old.kind == target.kind).then_some(new)
+        });
+        self.notebook_remap_cell_ui_for_snapshot(&map);
+        self.notebook_normalize_selection(after.cells.len());
+    }
+
     /// 折叠或展开第 `cell` 格的输出。
     fn notebook_toggle_output(&mut self, cell: usize) {
         if self.preview.notebook.outputs_collapsed.contains(&cell) {
@@ -1839,7 +2000,7 @@ impl App {
                 target.outputs_truncated = false;
             }
         });
-        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.notebook_bump_output_version();
         self.request_redraw();
     }
 
@@ -1855,17 +2016,51 @@ impl App {
     fn notebook_undo(&mut self, redo: bool) {
         self.preview.notebook.edit = None;
         self.preview.notebook.output_menu = None;
+        // Kể cả kernel idle, vẫn phải cập nhật parsed snapshot để lần run tiếp theo
+        // không đọc source/cell index của revision trước undo.
+        let before = self.active_notebook().map(|notebook| (*notebook).clone());
         let page = self.page_lines();
         let tab_width = self.editor.active_tab_width();
         let command = if redo { Command::Redo } else { Command::Undo };
-        let Some(doc) = self.editor.active_mut() else {
-            return;
+        let after_text = {
+            let Some(doc) = self.editor.active_mut() else {
+                return;
+            };
+            if doc.edit_blocked(&command).is_some() {
+                return;
+            }
+            let previous_revision = doc.revision;
+            doc.execute_with_auto_pairs(command, page, tab_width, self.config.auto_pairs);
+            let revision = doc.revision;
+            if revision == previous_revision || before.is_none() {
+                None
+            } else {
+                doc.text().rope().map(|rope| (rope.to_string(), revision))
+            }
         };
-        if doc.edit_blocked(&command).is_some() {
-            return;
+        if let (Some(before), Some((text, revision))) = (before, after_text) {
+            match winc_notebook::parse_notebook(&text, &Limits::default()) {
+                Ok(after) => {
+                    self.notebook_remap_kernel_cells_for_snapshot(&before, &after);
+                    // Cập nhật snapshot ngay để undo/redo liên tiếp dùng đúng trạng thái.
+                    // set_notebook sẽ từ chối nếu revision đã bị phiên bản mới hơn thay thế.
+                    let accepted = self
+                        .editor
+                        .active_mut()
+                        .is_some_and(|doc| doc.set_notebook(revision, Ok(after)));
+                    if !accepted {
+                        self.preview.notebook.kernel.running = None;
+                        self.preview.notebook.kernel.queue.clear();
+                    }
+                }
+                Err(_) => {
+                    // Không đoán vị trí khi notebook đã không còn hợp lệ.
+                    self.preview.notebook.kernel.running = None;
+                    self.preview.notebook.kernel.queue.clear();
+                }
+            }
         }
-        doc.execute_with_auto_pairs(command, page, tab_width, self.config.auto_pairs);
-        self.preview.notebook.live_version = self.preview.notebook.live_version.wrapping_add(1);
+        self.notebook_bump_output_version();
         self.request_redraw();
     }
 
@@ -1933,8 +2128,7 @@ impl App {
                                     .push(winc_notebook::stream_output(name, text));
                             }
                         }
-                        self.preview.notebook.live_version =
-                            self.preview.notebook.live_version.wrapping_add(1);
+                        self.notebook_bump_output_version();
                     }
                 }
                 KernelEvent::Display {
@@ -1957,8 +2151,7 @@ impl App {
                             Output::DisplayData { data, metadata }
                         };
                         running.outputs.push(output);
-                        self.preview.notebook.live_version =
-                            self.preview.notebook.live_version.wrapping_add(1);
+                        self.notebook_bump_output_version();
                     }
                 }
                 KernelEvent::Error {
@@ -1975,8 +2168,7 @@ impl App {
                             evalue,
                             traceback,
                         });
-                        self.preview.notebook.live_version =
-                            self.preview.notebook.live_version.wrapping_add(1);
+                        self.notebook_bump_output_version();
                     }
                 }
                 KernelEvent::Clear { id } => {
@@ -1984,8 +2176,7 @@ impl App {
                         && running.id == id
                     {
                         running.outputs.clear();
-                        self.preview.notebook.live_version =
-                            self.preview.notebook.live_version.wrapping_add(1);
+                        self.notebook_bump_output_version();
                     }
                 }
                 KernelEvent::Done {
@@ -2006,8 +2197,7 @@ impl App {
                         self.mutate_notebook(|notebook| {
                             notebook.set_outputs(cell, count, outputs);
                         });
-                        self.preview.notebook.live_version =
-                            self.preview.notebook.live_version.wrapping_add(1);
+                        self.notebook_bump_output_version();
                     }
                 }
                 KernelEvent::Fatal(reason) => {
@@ -2032,8 +2222,7 @@ impl App {
                     self.preview.notebook.kernel.running = None;
                     self.preview.notebook.kernel.queue.clear();
                     self.preview.notebook.kernel.status = KernelStatus::Failed(reason.clone());
-                    self.preview.notebook.live_version =
-                        self.preview.notebook.live_version.wrapping_add(1);
+                    self.notebook_bump_output_version();
                     self.flash(t!("preview-notebook-kernel-failed", reason = reason));
                     self.request_redraw();
                     return;
@@ -2048,8 +2237,7 @@ impl App {
                     }
                     self.preview.notebook.kernel.running = None;
                     self.preview.notebook.kernel.queue.clear();
-                    self.preview.notebook.live_version =
-                        self.preview.notebook.live_version.wrapping_add(1);
+                    self.notebook_bump_output_version();
                     self.request_redraw();
                     return;
                 }
@@ -2194,6 +2382,14 @@ impl App {
                 self.request_redraw();
                 return;
             }
+            // Click vào vùng output/header của code cell chỉ chọn cell, không
+            // biến vị trí ngoài source thành caret ở dòng cuối.
+            if !markdown && !self.notebook_editable_at(x, y) {
+                self.notebook_commit_edit();
+                self.notebook_set_focus(Some(slot.cell));
+                self.request_redraw();
+                return;
+            }
             let source = match already {
                 true => self
                     .preview
@@ -2316,22 +2512,36 @@ impl App {
             return;
         }
         let line_h = self.preview.notebook.layout.line_height.max(1.0);
+        let Some(cell) = self
+            .preview
+            .notebook
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.cells.get(edit.cell))
+        else {
+            return;
+        };
         let (line, _) = edit.line_col(edit.caret);
-        let top = slot.text.1 + line as f32 * line_h;
+        // `text` và `card` đều là toạ độ cửa sổ của lần vẽ trước; hiệu của
+        // chúng không đổi khi cuộn. Kết hợp với `cell.top` (toạ độ nội dung)
+        // để nhiều lần gọi liên tiếp không cộng dồn scroll.
+        let text_offset = slot.text.1 - slot.card.y;
+        let caret_top = cell.top + text_offset + line as f32 * line_h;
+        let scroll = self.preview.notebook.scroll as f32;
+        let top = view.y + caret_top - scroll;
         let bottom = top + line_h;
         let margin = (line_h * 0.5).min(view.h * 0.25);
         let min = view.y + margin;
         let max = view.bottom() - margin;
-        let mut scroll = self.preview.notebook.scroll as f32;
-        if top < min {
-            scroll -= min - top;
+        let next = if top < min {
+            caret_top - margin
         } else if bottom > max {
-            scroll += bottom - max;
+            caret_top + line_h - view.h + margin
         } else {
             return;
-        }
+        };
         let limit = self.preview.notebook.layout.max_scroll as f32;
-        let next = f64::from(scroll.clamp(0.0, limit));
+        let next = f64::from(next.clamp(0.0, limit));
         if (next - self.preview.notebook.scroll).abs() > 0.01 {
             self.preview.notebook.scroll = next;
             self.request_redraw();
@@ -2989,5 +3199,23 @@ mod tests {
         let root = PathBuf::from("/work/project2");
         assert_eq!(kernel_working_dir(Some(root.clone()), None), Some(root));
         assert_eq!(kernel_working_dir(None, None), None);
+    }
+
+    #[test]
+    fn run_all_queue_preserves_running_and_existing_requests() {
+        let mut session = KernelSession::default();
+        session.running = Some(RunningCell {
+            cell: 1,
+            id: 1,
+            outputs: Vec::new(),
+            count: None,
+        });
+        session.queue = VecDeque::from([2]);
+
+        App::notebook_queue_run_all(&mut session, &[0, 1, 2, 3, 3]);
+        assert_eq!(
+            session.queue.iter().copied().collect::<Vec<_>>(),
+            vec![2, 0, 3]
+        );
     }
 }
