@@ -333,11 +333,25 @@ impl App {
             Target::ImageHandle => Hover::ImageHandle,
             Target::MarkdownHandle(_) => Hover::None,
             Target::MarkdownInsert(element, side) => Hover::MarkdownInsert(element, side),
-            Target::MarkdownText(None)
-            | Target::PdfThumb(_)
-            | Target::Picture
-            | Target::Table
-            | Target::Notebook => Hover::None,
+            Target::Notebook
+                if self.preview.notebook.tip_hidden
+                    || self.preview.notebook.output_menu.is_some()
+                    || self.preview.notebook.kernel.picker.is_some() =>
+            {
+                Hover::None
+            }
+            Target::Notebook => self
+                .preview
+                .notebook
+                .layout
+                .tips
+                .iter()
+                .rev()
+                .find(|(rect, _, _)| rect.contains(x, y))
+                .map_or(Hover::None, |(_, _, id)| Hover::NotebookTip(*id)),
+            Target::MarkdownText(None) | Target::PdfThumb(_) | Target::Picture | Target::Table => {
+                Hover::None
+            }
             Target::GifToggle => Hover::GifToggle,
             Target::PdfTool(tool) => Hover::PdfTool(tool),
             Target::LatexStatus => Hover::LatexStatus,

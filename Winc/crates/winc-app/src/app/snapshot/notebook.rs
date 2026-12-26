@@ -1640,3 +1640,63 @@ fn notebook_output_click_does_not_enter_source_edit() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn notebook_toolbar_tips_use_shared_delay_and_button_anchor() {
+    let dir = search_folder("notebook-toolbar-tooltip");
+    let path = dir.join("demo.ipynb");
+    std::fs::write(&path, notebook_json()).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_notebooks();
+    paint(&mut app);
+
+    let (rect, text, id) = app
+        .preview
+        .notebook
+        .layout
+        .tips
+        .first()
+        .cloned()
+        .expect("notebook toolbar phải có tooltip");
+    app.on_mouse_move(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    assert_eq!(app.pointer.hover, Hover::NotebookTip(id));
+    assert!(app.pointer.hover.has_tooltip());
+    let since = app
+        .overlays
+        .tooltip
+        .since
+        .expect("hover nút notebook phải bắt đầu delay");
+    assert_eq!(app.tooltip_delay(), winc_theme::TOOLTIP_DELAY);
+    assert!(!app.overlays.tooltip.shown);
+
+    // Di chuột trong cùng nút không được reset delay.
+    app.on_mouse_move(rect.x + 2.0, rect.y + 2.0);
+    assert_eq!(app.overlays.tooltip.since, Some(since));
+
+    // Sau delay + fade, tooltip chung phải neo đúng vùng nút, không bám chuột.
+    app.overlays.tooltip.since =
+        Some(std::time::Instant::now() - app.tooltip_delay() - crate::app::animation::TOOLTIP_FADE);
+    paint(&mut app);
+    let last = app
+        .overlays
+        .tooltip
+        .last
+        .borrow()
+        .clone()
+        .expect("tooltip chung phải được vẽ");
+    assert_eq!(last.0, rect);
+    assert_eq!(last.1, text);
+    assert_eq!(last.2, crate::app::animation::TipPlace::Below);
+
+    // Sau click hoặc khi menu/Picker mở, không được hiện tooltip trở lại.
+    app.preview.notebook.tip_hidden = true;
+    assert_eq!(
+        app.hover_at(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+        Hover::None
+    );
+    app.preview.notebook.tip_hidden = false;
+
+    app.set_hover(Hover::None);
+    assert!(app.overlays.tooltip.since.is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

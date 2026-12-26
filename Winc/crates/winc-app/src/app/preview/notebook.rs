@@ -202,8 +202,8 @@ pub(crate) struct NotebookLayout {
     pub(crate) kernel_button: Option<Rect>,
     /// 当前展开的输出菜单所依附的三点按钮区域。
     pub(crate) menu_anchor: Option<Rect>,
-    /// 各按钮的悬停提示：区域与文字。
-    pub(crate) tips: Vec<(Rect, String)>,
+    /// 各按钮的悬停提示：区域、文字和稳定的按钮 ID。
+    pub(crate) tips: Vec<(Rect, String, NotebookButton)>,
     /// 代码（等宽）文字的字宽和行高，点击时按它算行列。
     pub(crate) cell_width: f32,
     pub(crate) line_height: f32,
@@ -267,6 +267,8 @@ pub(crate) struct CellSlot {
     pub(crate) cell: usize,
     /// 卡片。
     pub(crate) card: Rect,
+    /// 整行区域：卡片加上左右两侧的空白，用于点击选中单元格。右侧操作栏不算在内。
+    pub(crate) row: Rect,
     /// 源码文字区的左上角（窗口坐标，逻辑像素）。
     pub(crate) text: (f32, f32),
     /// 源码行数。
@@ -2319,7 +2321,7 @@ impl App {
             self.request_redraw();
             return;
         }
-        // 点在单元格上：选中它并把光标放到点中的行列。
+        // 点在单元格的整行上（卡片或左右空白）：选中它并把光标放到点中的行列。
         // 连击次数用于区分 Markdown 单元格的单击选中和双击编辑。
         let count = self.click_count(x, y);
         let slot = self
@@ -2328,7 +2330,7 @@ impl App {
             .layout
             .cells
             .iter()
-            .find(|slot| slot.card.contains(x, y))
+            .find(|slot| slot.row.contains(x, y))
             .copied();
         if let Some(slot) = slot {
             let already = self
@@ -2363,6 +2365,13 @@ impl App {
                 return;
             }
             if !slot.editable {
+                self.notebook_commit_edit();
+                self.notebook_set_focus(Some(slot.cell));
+                self.request_redraw();
+                return;
+            }
+            // 点在卡片两侧的空白：只选中该单元格，不进入编辑或放置光标。
+            if !slot.card.contains(x, y) {
                 self.notebook_commit_edit();
                 self.notebook_set_focus(Some(slot.cell));
                 self.request_redraw();

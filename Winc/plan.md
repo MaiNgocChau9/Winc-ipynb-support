@@ -711,3 +711,28 @@ và ghi Progress log ngay (phiên có thể bị ngắt bất kì lúc nào).
   Clear Outputs khi cell đang chạy và wheel runtime picker (wheel không đổi hiển thị). `WINC_FRAME_LOG=1`
   GUI thường không có log được capture; FPS kết luận từ bench release. Đã cập nhật
   `docs/notebook-bugfix-log.md`; chưa commit/push.
+- 2026-12-25 (NB-038 — tooltip notebook): thống nhất toolbar `.ipynb` với hệ thống tooltip
+  chung của các nút UI: hover đúng `NotebookButton`, delay 500 ms + fade, tooltip neo theo
+  `Rect` nút và đặt `Below`, không còn hiện ngay/bám chuột. Giữ `tip_hidden`, output menu và
+  runtime picker không hiện tooltip; nút mờ vẫn có ID dự phòng. Thêm test
+  `notebook_toolbar_tips_use_shared_delay_and_button_anchor`; `cargo fmt --all` pass,
+  notebook **68/68 pass**, full lib single-threaded **473 passed, 0 failed, 6 ignored**,
+  `cargo build --locked -p winc` pass. GUI debug đã xác nhận hover 200 ms chưa hiện tooltip,
+  800 ms hiện `Add Markdown cell` cố định dưới nút; chưa đo lại release. Chưa commit/push.
+- 2026-12-25 (NB-039 — gutter notebook): theo lựa chọn của người dùng, bỏ tick/x cạnh `[n]`;
+  thêm `RunButtonIcon`/`run_button_icon` để vẽ `Check`/`Close` **trong nút chạy**, `[n]` chỉ nằm
+  một mình bên dưới và khoảng cách nút → chữ là 7 px. Cách căn tick cạnh `[n]` trước đó đã bị
+  người dùng yêu cầu thay. Thêm test `execution_label_spaces_button_and_run_icon_uses_button`;
+  notebook **69/69 pass**, full lib single-threaded **474 passed, 0 failed, 6 ignored**.
+  Build debug riêng `target/tooltip-debug2` thành công trong 7m55s; GUI debug đã xác nhận tick
+  nằm trong nút chạy và `[1]` chỉ nằm một mình bên dưới. Đã dừng process tạm PID `2132` và dọn
+  file/target tạm. Chưa đo lại release; chưa commit/push.
+- 2026-12-26 (NB-040 — hover nút chạy notebook): người dùng yêu cầu hover phải hiện Play thay vì
+  giữ tick/x. Thêm tham số `hover` vào `run_button_icon`; hover luôn trả `Play` và dùng
+  `text_on_accent`, không hover giữ trạng thái cũ. Mở rộng test
+  `execution_label_spaces_button_and_run_icon_uses_button` cho ô thành công/lỗi khi hover.
+  Notebook test pass, full lib single-threaded **474 passed, 0 failed, 6 ignored**;
+  `cargo fmt --all` và `diff --check` pass. Release build thành công trong **10m34s**.
+  Đã tạo `release/out/Winc-0.3.1030-windows-x64-setup-new.exe`; `7z` xác nhận `winc.exe` trong
+  setup khớp SHA256 với `target/release/winc.exe`. Chưa kiểm chứng GUI hover trên release,
+  chưa cài setup; chưa commit/push.

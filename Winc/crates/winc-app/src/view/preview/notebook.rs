@@ -382,7 +382,6 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     draw_rail(app, frame, p, base, rail);
     draw_output_menu(app, frame, p, base, content);
     draw_runtime_picker(app, frame, p, base, area, app.layout.status);
-    draw_tooltip(app, frame, p, base, area);
 }
 
 /// 影响排版的界面状态（输出折叠/完整显示）的哈希。
@@ -476,13 +475,13 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
     let btn = RAIL_BTN.min(rail.w - 6.0).max(16.0);
     let bx = rail.x + (rail.w - btn) / 2.0;
     let mut y = (rail.y + 10.0).max(rail.y);
-    let mut tips: Vec<(Rect, String)> = Vec::new();
+    let mut tips: Vec<(Rect, String, NotebookButton)> = Vec::new();
     let mut buttons: Vec<(Rect, NotebookButton)> = Vec::new();
     // 一个操作栏按钮：`enabled` 为假时变淡且不接收点击。
     let mut place = |frame: &mut Frame<'_>,
                      y: &mut f32,
                      icon: Icon,
-                     id: Option<NotebookButton>,
+                     id: NotebookButton,
                      enabled: bool,
                      danger: bool,
                      tip: String| {
@@ -503,8 +502,8 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
             p.text_muted
         };
         draw_icon(frame, icon, rect, color, rail);
-        tips.push((rect, tip));
-        if enabled && let Some(id) = id {
+        tips.push((rect, tip, id));
+        if enabled {
             buttons.push((rect, id));
         }
     };
@@ -522,7 +521,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Play,
-        Some(NotebookButton::RunAll),
+        NotebookButton::RunAll,
         notebook.cells.iter().any(|c| c.kind.is_code()),
         false,
         t!("preview-notebook-run-all").to_string(),
@@ -531,7 +530,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Refresh,
-        Some(NotebookButton::Restart),
+        NotebookButton::Restart,
         has_kernel,
         false,
         t!("preview-notebook-kernel-restart").to_string(),
@@ -540,7 +539,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Stop,
-        Some(NotebookButton::Interrupt),
+        NotebookButton::Interrupt,
         running,
         true,
         if running {
@@ -554,7 +553,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Eraser,
-        Some(NotebookButton::ClearOutputs),
+        NotebookButton::ClearOutputs,
         has_outputs,
         false,
         t!("preview-notebook-clear-outputs").to_string(),
@@ -567,7 +566,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         } else {
             Icon::CollapseAll
         },
-        Some(NotebookButton::ToggleAllOutputs),
+        NotebookButton::ToggleAllOutputs,
         has_outputs,
         false,
         if all_collapsed {
@@ -581,7 +580,9 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::ArrowUp,
-        focus.map(NotebookButton::MoveUp),
+        focus
+            .map(NotebookButton::MoveUp)
+            .unwrap_or(NotebookButton::MoveUp(usize::MAX)),
         can_up,
         false,
         t!("preview-notebook-move-up").to_string(),
@@ -590,7 +591,9 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::ArrowDown,
-        focus.map(NotebookButton::MoveDown),
+        focus
+            .map(NotebookButton::MoveDown)
+            .unwrap_or(NotebookButton::MoveDown(usize::MAX)),
         can_down,
         false,
         t!("preview-notebook-move-down").to_string(),
@@ -600,7 +603,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Markdown,
-        Some(NotebookButton::AddMarkdown(target)),
+        NotebookButton::AddMarkdown(target),
         true,
         false,
         t!("preview-notebook-add-markdown").to_string(),
@@ -609,7 +612,7 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Code,
-        Some(NotebookButton::AddCode(target)),
+        NotebookButton::AddCode(target),
         true,
         false,
         t!("preview-notebook-add-code").to_string(),
@@ -619,7 +622,9 @@ fn draw_rail(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, rail:
         frame,
         &mut y,
         Icon::Trash,
-        focus.map(NotebookButton::Delete),
+        focus
+            .map(NotebookButton::Delete)
+            .unwrap_or(NotebookButton::Delete(usize::MAX)),
         can_move && count > 1,
         true,
         t!("preview-notebook-delete-cell").to_string(),
@@ -850,61 +855,6 @@ fn draw_runtime_picker(
             .buttons
             .push((button, NotebookButton::CreateVenv));
     }
-}
-
-/// 鼠标悬停在按钮上时显示提示文字。
-fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>, p: &Palette, base: f32, area: Rect) {
-    if !app.cursor_inside()
-        || app.preview.notebook.tip_hidden
-        || app.preview.notebook.output_menu.is_some()
-        || app.preview.notebook.kernel.picker.is_some()
-    {
-        return;
-    }
-    let (mx, my) = app.mouse_position();
-    let Some((_, text)) = app
-        .preview
-        .notebook
-        .layout
-        .tips
-        .iter()
-        .rev()
-        .find(|(rect, _)| rect.contains(mx, my))
-        .cloned()
-    else {
-        return;
-    };
-    if text.is_empty() {
-        return;
-    }
-    let size = (ui_size(base) * 0.92).round().max(9.0);
-    let font = Font::ui(size);
-    let m = frame.metrics(font);
-    let max_w = (area.w - 16.0).max(60.0);
-    let text_w = frame.measure(font, &text).min(max_w - 16.0);
-    let w = text_w + 16.0;
-    let h = (m.ascent + m.descent).max(size) + 10.0;
-    let mut x = mx + 10.0;
-    if x + w > area.right() - 4.0 {
-        x = mx - w - 8.0;
-    }
-    let x = x.clamp(area.x + 4.0, (area.right() - w - 4.0).max(area.x + 4.0));
-    let mut y = my + 18.0;
-    if y + h > area.bottom() - 4.0 {
-        y = my - h - 8.0;
-    }
-    let y = y.clamp(area.y + 4.0, (area.bottom() - h - 4.0).max(area.y + 4.0));
-    let rect = Rect::new(x, y, w, h);
-    frame.surface_clipped(rect, 5.0, p.popup_bg, area);
-    frame.stroke(&rounded_frame(rect, 5.0), 1.0, p.popup_border, area);
-    let baseline = rect.y + (h - (m.ascent + m.descent)) / 2.0 + m.ascent;
-    frame.text(
-        font,
-        (rect.x + 8.0, baseline),
-        &text,
-        p.text,
-        rect.inset(2.0, 0.0),
-    );
 }
 
 /// 代码框的高度（不含卡片内边距）。
@@ -1692,6 +1642,50 @@ fn lay_prose(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunButtonIcon {
+    Play,
+    Check,
+    Close,
+}
+
+fn run_button_icon(error: bool, show_ok: bool, hover: bool) -> RunButtonIcon {
+    if hover {
+        RunButtonIcon::Play
+    } else if error {
+        RunButtonIcon::Close
+    } else if show_ok {
+        RunButtonIcon::Check
+    } else {
+        RunButtonIcon::Play
+    }
+}
+
+/// Vị trí của `[n]` bên dưới nút chạy.
+struct ExecutionLabelLayout {
+    start: f32,
+    baseline: f32,
+}
+
+fn execution_label_layout(
+    gcx: f32,
+    gutter_left: f32,
+    gutter: f32,
+    button_bottom: f32,
+    label_width: f32,
+    ascent: f32,
+    descent: f32,
+) -> ExecutionLabelLayout {
+    let centered = gcx - label_width / 2.0;
+    let start = centered
+        .min(gutter_left + gutter - label_width - 2.0)
+        .max(gutter_left + 2.0);
+    // Giữ khoảng thở giữa nút chạy và `[n]`.
+    let label_top = button_bottom + 7.0;
+    let baseline = label_top + (ascent + descent) / 2.0 + 1.0;
+    ExecutionLabelLayout { start, baseline }
+}
+
 /// 绘制排好版的整份笔记本。
 fn draw_cache(
     app: &mut App,
@@ -1726,6 +1720,7 @@ fn draw_cache(
     let cursor = app.cursor_inside();
     app.preview.notebook.layout.cell_width = cell_w;
     app.preview.notebook.layout.line_height = line_h;
+    let row_w = (area.w - RAIL_W.min(area.w)).max(0.0);
     // 所有单元格的位置（含屏幕外的），点击时按它把坐标换成行列。
     for (ci, cell) in cache.cells.iter().enumerate() {
         let y = (area.y + cell.top - scroll).round();
@@ -1765,6 +1760,7 @@ fn draw_cache(
             .push(crate::app::preview::notebook::CellSlot {
                 cell: ci,
                 card,
+                row: Rect::new(area.x, y, row_w, cell.height),
                 text: (text_x, text_y),
                 lines,
                 editable: !cell.collapsed,
@@ -1986,6 +1982,7 @@ fn draw_cache(
                     .cells
                     .get(ci)
                     .and_then(|cell| cell.execution_count);
+                let show_ok = !is_running && !is_queued && count.is_some() && !cell.error;
                 let gutter_left = card_x - cache.gutter;
                 let gcx = gutter_left + cache.gutter / 2.0;
                 // 左侧圆形运行按钮：运行中显示旋转弧（点击中断），排队显示时钟，空闲显示播放。
@@ -2009,11 +2006,11 @@ fn draw_cache(
                         .layout
                         .buttons
                         .push((btn_rect, NotebookButton::Interrupt));
-                    app.preview
-                        .notebook
-                        .layout
-                        .tips
-                        .push((btn_rect, t!("preview-notebook-stop-cell").to_string()));
+                    app.preview.notebook.layout.tips.push((
+                        btn_rect,
+                        t!("preview-notebook-stop-cell").to_string(),
+                        NotebookButton::Interrupt,
+                    ));
                 } else if is_queued {
                     frame.surface_clipped(btn_rect, btn_r, card_bg, area);
                     frame.stroke(
@@ -2035,24 +2032,34 @@ fn draw_cache(
                             area,
                         );
                     }
-                    icons::play_solid(
-                        frame,
-                        (gcx, btn_rect.y + btn_r),
-                        if over_btn { p.text_on_accent } else { p.accent },
-                        area,
-                    );
+                    let center = (gcx, btn_rect.y + btn_r);
+                    let icon = run_button_icon(cell.error, show_ok, over_btn);
+                    let icon_color = if over_btn {
+                        p.text_on_accent
+                    } else {
+                        match icon {
+                            RunButtonIcon::Check => ok_color(p),
+                            RunButtonIcon::Close => p.error,
+                            RunButtonIcon::Play => p.accent,
+                        }
+                    };
+                    match icon {
+                        RunButtonIcon::Check => icons::check(frame, center, 10.0, icon_color, area),
+                        RunButtonIcon::Close => icons::close(frame, center, 9.0, icon_color, area),
+                        RunButtonIcon::Play => icons::play_solid(frame, center, icon_color, area),
+                    }
                     app.preview
                         .notebook
                         .layout
                         .buttons
                         .push((btn_rect, NotebookButton::Run(ci)));
-                    app.preview
-                        .notebook
-                        .layout
-                        .tips
-                        .push((btn_rect, t!("preview-notebook-run-cell").to_string()));
+                    app.preview.notebook.layout.tips.push((
+                        btn_rect,
+                        t!("preview-notebook-run-cell").to_string(),
+                        NotebookButton::Run(ci),
+                    ));
                 }
-                // 执行序号和执行状态：`[n]` 后面跟绿色对勾或红色叉。
+                // 执行序号单独放在运行按钮下方；tick/x đã nằm trong nút chạy.
                 let label = if is_running {
                     "[*]".to_owned()
                 } else {
@@ -2064,33 +2071,23 @@ fn draw_cache(
                 let mono = Font::mono((base * 0.78).round().max(9.0));
                 let lm = frame.metrics(mono);
                 let lw = frame.measure(mono, &label);
-                let show_ok = !is_running && !is_queued && count.is_some() && !cell.error;
-                let mark_w = if cell.error || show_ok { 10.0 } else { 0.0 };
-                // `[n]` 单独居中在运行按钮正下方；状态标记紧跟其右侧。
-                // 只有整组放不下时才左移，避免标记画到卡片上。
-                let group_w = lw + if mark_w > 0.0 { 3.0 + mark_w } else { 0.0 };
-                let centered = gcx - lw / 2.0;
-                let start = centered
-                    .min(gutter_left + cache.gutter - group_w - 2.0)
-                    .max(gutter_left + 2.0);
-                let label_top = btn_rect.bottom() + 3.0;
-                let baseline = label_top + (lm.ascent + lm.descent) / 2.0 + 1.0;
+                let execution = execution_label_layout(
+                    gcx,
+                    gutter_left,
+                    cache.gutter,
+                    btn_rect.bottom(),
+                    lw,
+                    lm.ascent,
+                    lm.descent,
+                );
                 let label_color = if is_running { p.accent } else { p.text_dim };
-                frame.text(mono, (start, baseline), &label, label_color, area);
-                if mark_w > 0.0 {
-                    let mark = Rect::new(
-                        start + lw + 3.0,
-                        label_top,
-                        mark_w,
-                        (lm.ascent + lm.descent).max(8.0),
-                    );
-                    let center = (mark.x + mark.w / 2.0, mark.y + mark.h / 2.0);
-                    if cell.error {
-                        icons::close(frame, center, 7.0, p.error, area);
-                    } else {
-                        icons::check(frame, center, 8.0, ok_color(p), area);
-                    }
-                }
+                frame.text(
+                    mono,
+                    (execution.start, execution.baseline),
+                    &label,
+                    label_color,
+                    area,
+                );
                 // 代码框：浅底色、细边。
                 let lines_h = lines.len().max(1) as f32 * line_h;
                 let code_h = lines_h + CODE_PAD_Y * 2.0;
@@ -2190,11 +2187,11 @@ fn draw_cache(
                         .layout
                         .buttons
                         .push((chev, NotebookButton::ToggleOutput(ci)));
-                    app.preview
-                        .notebook
-                        .layout
-                        .tips
-                        .push((chev, t!("preview-notebook-output-toggle").to_string()));
+                    app.preview.notebook.layout.tips.push((
+                        chev,
+                        t!("preview-notebook-output-toggle").to_string(),
+                        NotebookButton::ToggleOutput(ci),
+                    ));
                     let dots = Rect::new(chev.right() + 1.0, hy, hb, hb);
                     let dots_hover = cursor && dots.contains(mx, my);
                     let menu_open = app.preview.notebook.output_menu == Some(ci);
@@ -2218,11 +2215,11 @@ fn draw_cache(
                         .layout
                         .buttons
                         .push((dots, NotebookButton::OutputMenu(ci)));
-                    app.preview
-                        .notebook
-                        .layout
-                        .tips
-                        .push((dots, t!("preview-notebook-output-menu").to_string()));
+                    app.preview.notebook.layout.tips.push((
+                        dots,
+                        t!("preview-notebook-output-menu").to_string(),
+                        NotebookButton::OutputMenu(ci),
+                    ));
                     if menu_open {
                         app.preview.notebook.layout.menu_anchor = Some(dots);
                     }
@@ -3090,5 +3087,19 @@ mod tests {
         cache_pixels_in(&mut images, key(0), &pixels(4), 8);
         cache_pixels_in(&mut images, key(1), &pixels(12), 8);
         assert!(images.is_empty());
+    }
+
+    #[test]
+    fn execution_label_spaces_button_and_run_icon_uses_button() {
+        let layout = execution_label_layout(25.0, 0.0, 50.0, 30.0, 18.0, 10.0, 3.0);
+        assert!((layout.start - 16.0).abs() < 0.01);
+        assert!((layout.baseline - 44.5).abs() < 0.01);
+        // Đáy nút là 30, đỉnh chữ cách ít nhất 4 px thay vì gần như chạm nhau.
+        assert!(layout.baseline - 10.0 - 30.0 >= 4.0);
+        assert_eq!(run_button_icon(false, true, false), RunButtonIcon::Check);
+        assert_eq!(run_button_icon(true, false, false), RunButtonIcon::Close);
+        assert_eq!(run_button_icon(false, false, false), RunButtonIcon::Play);
+        assert_eq!(run_button_icon(false, true, true), RunButtonIcon::Play);
+        assert_eq!(run_button_icon(true, false, true), RunButtonIcon::Play);
     }
 }

@@ -58,6 +58,8 @@ pub enum Hover {
     GifToggle,
     /// PDF 预览右下角工具栏上的按钮。
     PdfTool(crate::app::preview::pdf::PdfTool),
+    /// Notebook 工具栏或单元格按钮，参数是稳定的按钮 ID。
+    NotebookTip(crate::app::preview::notebook::NotebookButton),
     /// LaTeX 预览右上角的编译状态（有错误时）。
     LatexStatus,
     /// 行号栏里 LaTeX 编译出错的红点，参数是行（从 0 起）。
@@ -204,6 +206,7 @@ impl Hover {
                 | Hover::GifToggle
                 | Hover::Problem(_)
                 | Hover::BarButton(_)
+                | Hover::NotebookTip(_)
                 | Hover::ViewTab(_)
                 | Hover::Outline(OutlineTarget::FoldAll)
                 | Hover::Debug(

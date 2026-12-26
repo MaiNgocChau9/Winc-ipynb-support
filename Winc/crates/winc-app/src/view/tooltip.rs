@@ -281,6 +281,17 @@ fn button_tip(app: &App) -> Option<(Rect, String)> {
                 winc_layout::with_key(tool.label(), Some(tool.action())),
             )
         }
+        Hover::NotebookTip(id) => {
+            let (rect, label, _) = app
+                .preview
+                .notebook
+                .layout
+                .tips
+                .iter()
+                .rev()
+                .find(|(_, _, tip)| *tip == id)?;
+            (*rect, label.clone())
+        }
         // Markdown 预览拖动把手上下方的插入块按钮：提示在上方或下方插入块。
         Hover::MarkdownInsert(element, side) => {
             let rect = app.preview.markdown.insert_rect(app, element, side)?;
