@@ -1,226 +1,162 @@
 <p align="center">
-  <img src="./crates/winc-app/assets/icon.svg" alt="winc" width="128" />
+  <img src="./crates/winc-app/assets/icon.svg" alt="Winc" width="128" />
 </p>
 
-<h1 align="center">Winc</h1>
+<h1 align="center">Winc — Notebook <code>.ipynb</code></h1>
 
 <p align="center">
-  A lighter, faster, more comfortable desktop editor.
-</p>
-
-<p align="center">
-  English | <a href="./README.zh-CN.md">简体中文</a>
+  Trình soạn thảo desktop nhẹ, nhanh, viết bằng Rust — bản fork bổ sung và tối ưu trải nghiệm Jupyter Notebook.
 </p>
 
 <p align="center">
-  <a href="https://winc.si"><img alt="Website" src="https://img.shields.io/badge/Website-winc.si-black" /></a>
-  <a href="https://discord.gg/6jd567tUkH"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865f2?logo=discord&logoColor=white" /></a>
-  <a href="https://winc.si/sponsor"><img alt="Sponsor" src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa" /></a>
+  <a href="https://github.com/MaiNgocChau9/Winc-ipynb-support/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/MaiNgocChau9/Winc-ipynb-support?label=release" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
-  <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
-  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.99.1-b7410e" />
+  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-555" />
 </p>
 
-<p align="center">
-  <a href="https://winc.si/downloads"><img alt="Download Winc" src="./.github/assets/download-en.svg" /></a>
-</p>
+> Dự án được phát triển dựa trên [Winc](https://github.com/DEEIX-AI/Winc) của DEEIX AI. Bản fork này tập trung vào hỗ trợ chỉnh sửa và chạy Jupyter Notebook (`.ipynb`) mượt mà ngay trong trình soạn thảo.
 
-## Overview
+## Giới thiệu
 
-winc is a desktop editor built with Rust and [CPUI](https://github.com/DEEIX-AI/cpui), our own UI toolkit. It starts in about a tenth of a second, stays light with large files open, and responds to every keystroke and scroll at once.
+Đây là bản fork của **Winc** với trọng tâm là làm cho file `.ipynb` trở thành công dân hạng nhất: mở trực tiếp dưới dạng notebook, sửa từng cell, chạy code bằng kernel Python, xem output phong phú và thao tác bàn phím tương tự các notebook editor phổ biến.
 
-Winc is pronounced /wɪŋk/, like *wink*. 
+Winc gốc vốn được thiết kế để khởi động nhanh, ngốn ít RAM và phản hồi tức thì khi gõ hay cuộn. Bản fork kế thừa toàn bộ nền tảng đó và bổ sung động cơ notebook riêng (crate `winc-notebook` cùng phần giao diện trong `winc-app`).
 
-A blink takes 100–400 ms; Winc goes from a cold start to its first frame in 95 ms, ready in the wink of an eye.
+## Tính năng Notebook
 
-| Measure | Result |
+| Nhóm | Khả năng |
 | --- | --- |
-| Cold start to first frame | 95 ms |
-| Memory with a 100 MB file open | 35 MB |
-| Opening a 3.9 GB file with 41 million lines | 154 ms |
-| Keystroke to frame | 1.0 ms |
-| Frame time while scrolling | 0.6 ms |
+| Mở và hiển thị | Mở file `.ipynb` (nbformat v4) dưới dạng giao diện notebook; tách rõ cell code/Markdown, số thứ tự thực thi `[n]`, trạng thái đang chạy/thành công/lỗi |
+| Chỉnh sửa cell | Sửa trực tiếp source trong cell với undo/redo, chọn nhiều dòng, nhiều con trỏ, IME tiếng Việt/Trung/Nhật, auto-pairs, comment dòng/khối, di chuyển dòng, copy/cut/paste |
+| Markdown | Render Markdown (kể cả công thức, bảng, hình ảnh đính kèm…) trong cell; click chọn cell, double-click để vào chế độ sửa source |
+| Quản lý cell | Thêm cell code/Markdown, di chuyển lên/xuống, xoá, chọn một hoặc nhiều cell bằng `Shift`/`Ctrl` + click hoặc phím mũi tên |
+| Kernel Python | Chọn Python/kernel từ thanh công cụ, tạo nhanh môi trường ảo `.venv`, chạy một cell, chạy tất cả, dừng, khởi động lại kernel |
+| Output | Hiển thị text có màu ANSI, JSON, Markdown, HTML và ảnh; cuộn output dài bằng chuột/thanh cuộn, thu gọn/mở rộng output, xoá output từng cell hoặc toàn bộ |
+| Tìm kiếm | Tìm và thay thế trong notebook, lọc theo source/markdown/output, hỗ trợ biểu thức chính quy |
+| Giao diện | Tooltip đồng bộ với hệ thống tooltip chung; nút chạy đổi icon theo trạng thái; không có vùng hover xám thừa khi rê chuột vào cell |
 
-Measured on macOS; results vary with hardware and system load.
+> Trạng thái và nhật ký sửa lỗi notebook được ghi lại trong [`docs/notebook-bugfix-log.md`](./docs/notebook-bugfix-log.md), kế hoạch phát triển trong [`plan.md`](./plan.md) và [`docs/notebook-editing-plan.md`](./docs/notebook-editing-plan.md).
 
-## Features
+## Tính năng kế thừa từ Winc
 
-| Area | Capabilities |
+| Nhóm | Khả năng |
 | --- | --- |
-| Editing | Multiple cursors, find and replace, split panes, native input methods, smooth scrolling in gigabyte-sized files, interactive color picker, and a Vim mode that also works in previews, the file tree, and Git logs |
-| Syntax | Highlighting for common programming, markup, data, and configuration languages, with lightweight go-to-definition and find usages that need no language server |
-| LSP | Language Server Protocol support with completions, hover, diagnostics, inlay hints, go-to-definition, find references, rename, and code actions, using built-in or project-selected servers |
-| Formatting | Whole-file formatting through rustfmt, Prettier, Black, Ruff, gofmt, and other external tools |
-| Preview | Live-editable Markdown with outline, math, and Mermaid diagrams, plus images, SVG, PDF and LaTeX (macOS and Windows, and PDF on Linux with poppler-utils), Word documents, and spreadsheets, with the source one click away |
-| Git | Multi-repository support, worktrees, side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging area or checkbox commits, hunk staging, push, commit graph with branch tree and working-tree comparison, and blame |
-| Project | A file tree, quick open, and project search that follows `.gitignore` and `files.exclude`, in the sidebar or a dialog, with results as a list or a tree |
-| Terminal | An integrated terminal with split panes, tab groups, independent light/dark theme, and automatic project Python environments; save run configurations in `.winc/run.json`, or run the current Python or shell script in the terminal |
-| Remote | SSH remote: edit, search, format, use Git, and open terminals in folders on Linux, macOS and Windows hosts; on Windows, open folders in WSL distributions |
-| Plugins | Extensible plugin system for custom commands, themes, languages, and language servers |
-| Interface | Built-in light and dark themes, custom themes from JSON files, and a complete interface in English, Simplified Chinese, and Traditional Chinese |
-| Modules | Git, the terminal, SSH remote, LSP, and plugins can each be turned off; the start page sets up appearance, theme, language, and modules on first launch |
-| Updates | Signed in-app updates on all three platforms, with the release notes shown after each update |
+| Soạn thảo | Nhiều con trỏ, tìm/thay thế, chia đôi khung, gõ tiếng Việt qua IME, cuộn mượt với file lớn, chọn màu tương tác, chế độ Vim |
+| Cú pháp | Tô màu cho các ngôn ngữ lập trình, markup, dữ liệu và cấu hình phổ biến; go-to-definition và find usages nhẹ |
+| LSP | Gợi ý, hover, chẩn đoán lỗi, inlay hints, go-to-definition, find references, rename và code actions |
+| Định dạng | Định dạng cả file bằng rustfmt, Prettier, Black, Ruff, gofmt và các công cụ ngoài khác |
+| Xem trước | Markdown có outline/toán/Mermaid, ảnh, SVG, PDF, LaTeX, tài liệu Word và bảng tính |
+| Git | Nhiều repo, worktree, diff cạnh nhau, staging theo dòng/checkbox, commit, push, commit graph và blame |
+| Dự án | Cây file, quick open, tìm kiếm theo `.gitignore` và `files.exclude` |
+| Terminal | Terminal tích hợp, chia khung, nhóm tab, tự nhận môi trường Python của dự án và cấu hình chạy trong `.winc/run.json` |
+| Remote | SSH remote để sửa, tìm kiếm, định dạng, dùng Git và mở terminal trên host Linux/macOS/Windows; mở thư mục trong WSL trên Windows |
+| Giao diện | Giao diện sáng/tối, theme JSON tuỳ chỉnh, tiếng Anh/Trung giản thể/Trung phồn thể |
 
-On touchscreens, tap to press buttons and place the caret, double-tap to select a word, swipe to scroll, drag scrollbars and dividers, and hold for 500 ms to open the context menu. On Windows, the title bar and window edges also respond to touch, with the same snapping as the mouse.
+## Tải và cài đặt
 
-Image, SVG, and PDF previews zoom with Ctrl (⌘ on macOS) and the wheel, a pinch, or Ctrl/⌘ with `+`, `-`, and `0`, keeping the point under the pointer in place. Scroll or drag to pan, and double-click to fit the window again.
+### Windows (x64)
 
-To use Pyright for Python in one project, put `{"lsp":{"select":{"python":"pyright-langserver"}}}` in that folder’s `.winc/config.json`. Choose a program name from the language’s configured commands, or from its built-in servers if no commands are configured. To use the server installed in the project’s own environment (`.venv`, `node_modules/.bin`, and similar), use `"environment"` as the value. Winc asks for confirmation before starting the selected server. If the name isn’t recognised, Winc falls back to the default server and shows a warning.
+Tải bản cài đặt mới nhất tại [GitHub Releases](https://github.com/MaiNgocChau9/Winc-ipynb-support/releases/latest):
 
-Open **Settings › Plugins › Browse** to get the official Winc plugin list. Winc downloads the listed commit from GitHub, verifies the selected plugin’s files, and installs only that plugin. Updates follow the versions in the list.
+- File: `Winc-<phiên bản>-windows-x64-setup.exe` (bản mới nhất: **v0.3.1031**)
+- Chạy file setup và làm theo hướng dẫn.
+- Bản cài đặt theo người dùng vào `%LOCALAPPDATA%\Programs\winc`, tạo shortcut trong Start Menu và mục gỡ cài đặt trong Windows Settings.
+- Bản phát hành hiện **chưa được ký số**, nên Windows SmartScreen có thể cảnh báo. Chọn **More info → Run anyway** nếu tin tưởng nguồn tải.
 
-For manual installation, choose **Add Plugin** and select a Git URL, a folder or a ZIP archive. A repository keeps its plugins in `plugins/<directory>/plugin.json`. You can select the repository, its `plugins/` folder or an individual plugin folder. GitHub source ZIPs are also supported. When a source contains several plugins, choose which ones to install. Plugins installed from a Git URL check for updates on the repository’s default branch. Folder and ZIP installations are updated by installing a new copy.
+### Các nền tảng khác
 
-## Platforms
+Phần lõi Winc hỗ trợ macOS, Linux và Windows. Bản fork này được build và phát hành chủ yếu cho Windows x64; nếu cần các nền tảng khác, có thể tự build từ mã nguồn bên dưới.
 
-| Platform | Requirements | Package |
-| --- | --- | --- |
-| macOS | macOS 11 or later, Apple silicon or Intel | Disk image, Homebrew |
-| Linux | x86_64 or ARM64, glibc 2.28 or later, X11 or Wayland | AppImage, deb, rpm, Arch repository |
-| Windows | Windows 10 1809 or later, x86_64 or ARM64 | NSIS, MSI, portable ZIP, winget, Scoop |
+## Build từ mã nguồn
 
-Download winc from [winc.si](https://winc.si/downloads); every version is on [GitHub Releases](https://github.com/DEEIX-AI/Winc/releases). winc is developed and tested mainly on macOS.
+Yêu cầu:
 
-On macOS, winc is also available through Homebrew, and Homebrew installs update in the app.
+- Rust toolchain **1.99.1** (được chỉ định sẵn trong [`rust-toolchain.toml`](./rust-toolchain.toml))
+- Windows: MSVC Build Tools
+- Linux/macOS: các thư viện phát triển cơ bản của hệ điều hành
 
-```sh
-brew install --cask winc
+```bash
+# Build bản debug để chạy thử
+cargo build --locked -p winc
+./target/debug/winc            # Windows: .\target\debug\winc.exe
+
+# Build bản release
+cargo build --release --locked -p winc
+./target/release/winc          # Windows: .\target\release\winc.exe
+
+# Mở sẵn một file hoặc thư mục
+cargo run --release --locked -p winc -- path/to/notebook.ipynb
 ```
 
-On Windows, winc is also available through winget and Scoop. winget installs update in the app; Scoop installs update with `scoop update winc`.
+Nếu máy ít RAM/CPU, nên giới hạn số job biên dịch và tắt debug info khi build cục bộ:
 
 ```powershell
-winget install DEEIX-AI.Winc
-scoop bucket add extras; scoop install extras/winc
+$env:CARGO_BUILD_JOBS = "2"
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
+cargo build --locked -p winc
 ```
 
-On Arch Linux and Arch-based distributions such as CachyOS and Omarchy (x86_64), install winc from the official repository; it then updates with `sudo pacman -Syu`.
+Chỉ cần kiểm tra lỗi biên dịch nhanh mà không tạo file chạy:
 
 ```bash
-sudo pacman -S winc
+cargo check --locked -p winc-app --lib
 ```
 
-To use the signed winc repository instead, which also serves Arch Linux ARM (aarch64), run this command. It adds the repository ahead of the others so that pacman installs and updates winc from it; running it again reorders an earlier setup.
+## Kiểm thử
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fLO https://winc.si/releases/arch/install-arch.sh && sudo bash install-arch.sh
-```
+# Toàn bộ test của winc-app (gồm test notebook)
+cargo test --locked -p winc-app --lib
 
-The portable ZIP keeps settings and state in the `data` folder beside `winc.exe`. Without that folder, they are kept in the user profile.
+# Chỉ test notebook
+cargo test --locked -p winc-app --lib app::snapshot::notebook
 
-## Command Line
-
-```bash
-winc .                  # open the current folder
-winc -a .               # add the current folder to the current window
-winc file.rs:12:5       # open a file at a line and column
-winc file.rs 12 5       # line and column as separate arguments (existing paths take priority)
-winc --wait file        # wait until the tab closes, for example as the Git editor
-cargo build 2>&1 | winc -   # read standard input
-```
-
-Homebrew, the Windows installers, winget, Scoop, and the deb, rpm, and Arch packages put `winc` on `PATH`; the portable ZIP does not. On macOS, choose **Winc → Install winc Command…** in the menu bar or run **Shell Command: Install winc Command** from the command palette; for the AppImage, use the command palette.
-
-On macOS the app is launched by the system and does not inherit the environment of your shell. Run `winc --new-instance` to keep it.
-
-## Building from Source
-
-winc builds with Rust 1.99.1; `rust-toolchain.toml` selects the toolchain automatically.
-
-```bash
-cargo run --release                 # build and run
-cargo run --release -- <path>       # open a file or folder
-```
-
-For versioning, signing configuration and release workflows, see [Releasing winc](release/README.md).
-
-## Development
-
-```bash
-cargo xtask test                    # test the crates changed since HEAD on macOS and Linux
-cargo xtask test --all              # test the whole workspace on macOS and Linux
+# Kiểm tra định dạng và clippy
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo xtask bench                   # measure startup, memory, and scrolling against budgets
 ```
 
-On Windows, use `cargo test --workspace --locked --no-fail-fast` to test the whole workspace.
+## Cấu trúc kho mã
 
-The interface is written in Rust. Windows come from winit, and rendering is done on the CPU by [CPUI](https://github.com/DEEIX-AI/cpui)'s renderer, `cpui-render`. On macOS, frames are written directly to an IOSurface.
-
-The workspace is split into crates by responsibility:
-
-| Crate | Responsibility |
+| Crate / thư mục | Nhiệm vụ |
 | --- | --- |
-| `winc-core` | Text, editing, undo, and diffing, independent of the interface |
-| `winc-syntax` | Syntax highlighting: built-in `limn` grammars and runtime hybrid-DFA language definitions |
-| `winc-search` | Project search, `.gitignore` and `files.exclude` filtering, and background search workers |
-| `winc-lsp` | Language Server Protocol client, server lifecycle, and protocol types |
-| `winc-editor` | Editor logic: documents, file tree, Git, and formatting |
-| `winc-emoji` | Emoji metadata and lookup tables |
-| `winc-vim` | Vim mode without the interface: key notation, the command table, parsing, and evaluation |
-| `winc-backend` | File system access for local paths and for paths on remote hosts |
-| `winc-server` | The server process that runs on a remote host and serves file operations over SSH |
-| `winc-watch` | Watches folders on the machine that holds them (WSL distributions, remote hosts) |
-| `winc-preview` | Previews for images, SVG, Markdown, PDF, Word documents, and spreadsheets |
-| `winc-typeset` | Layout for the Markdown preview |
-| `winc-pty` | Terminal emulation and the pseudo-terminal helper process |
-| `winc-config` | Configuration and state files |
-| `winc-i18n` | Interface strings (Fluent bundles) |
-| `winc-version` | The product version, read from the `VERSION` file |
-| `winc-app` | The application: windows, events, and views |
-| `winc` | The executable's entry point, which only calls into `winc-app` |
-| `xtask` | Development automation: tests, benchmarks, and packaging |
+| `winc-notebook` | Mô hình hóa notebook `.ipynb`, đọc/ghi nbformat, output, ảnh và tiện ích notebook |
+| `winc-core` | Văn bản, chỉnh sửa, undo, diff, độc lập với giao diện |
+| `winc-editor` | Logic editor: tài liệu, cây file, Git, định dạng |
+| `winc-syntax` | Tô màu cú pháp và định nghĩa ngôn ngữ |
+| `winc-search` | Tìm kiếm dự án, lọc theo `.gitignore`/`files.exclude` |
+| `winc-lsp` | Client và quản lý vòng đời Language Server |
+| `winc-preview` | Xem trước ảnh, SVG, Markdown, PDF, Word, bảng tính |
+| `winc-typeset` | Dàn trang Markdown |
+| `winc-pty` | Giả lập terminal và tiến trình pty |
+| `winc-backend` | Truy cập file cục bộ và remote |
+| `winc-config` | Đọc/ghi cấu hình và trạng thái |
+| `winc-i18n` | Chuỗi giao diện (Fluent) |
+| `winc-version` | Phiên bản sản phẩm, đọc từ file `VERSION` |
+| `winc-app` | Ứng dụng: cửa sổ, sự kiện, giao diện, notebook UI |
+| `winc` | Điểm khởi chạy của file thực thi |
+| `xtask` | Tự động hoá phát triển: test, benchmark, icons, đóng gói |
 
-## Contributing
+Tài liệu nội bộ thêm:
 
-Contributions are welcome. Please read [CONTRIBUTING.md](.github/CONTRIBUTING.md) before you open a pull request, and open it against the `dev` branch. All contributors sign the [Contributor License Agreement](.github/CLA.md) and follow the [Code of Conduct](.github/CODE_OF_CONDUCT.md). To report a vulnerability, see [SECURITY.md](.github/SECURITY.md).
+- [`docs/notebook-bugfix-log.md`](./docs/notebook-bugfix-log.md) — nhật ký lỗi và cách sửa notebook
+- [`docs/notebook-editing-plan.md`](./docs/notebook-editing-plan.md) — kế hoạch nâng cấp chỉnh sửa notebook
+- [`docs/notebook-vscode-reference.md`](./docs/notebook-vscode-reference.md) — đối chiếu hành vi với VS Code
+- [`release/README.md`](./release/README.md) — quy trình phát hành gốc của Winc
 
-## Sponsorship
+## Góp ý và báo lỗi
 
-Winc is free and open source. Thank you to every sponsor: your support goes into developing and maintaining Winc.
+Vui lòng mở issue tại [MaiNgocChau9/Winc-ipynb-support Issues](https://github.com/MaiNgocChau9/Winc-ipynb-support/issues), kèm:
 
-- **Individuals:** monthly on Afdian, or once with WeChat Pay
-- **Companies:** open to sponsorship and partnerships; please say what you have in mind when you write
-- **Infrastructure:** CI runners, servers and other resources
+- Phiên bản đang dùng (`VERSION` hoặc tên file setup)
+- File `.ipynb` mẫu tối giản tái hiện lỗi (nếu có)
+- Các bước thực hiện và kết quả mong đợi
 
-To sponsor as an individual, visit [winc.si/sponsor](https://winc.si/sponsor), or:
+Nếu lỗi nằm ở phần lõi không liên quan notebook, có thể tham khảo thêm kho gốc [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc).
 
-<details>
-<summary>Afdian and WeChat Pay</summary>
-<br>
+## Giấy phép và ghi công
 
-Afdian: [afdian.com/a/chenyme](https://afdian.com/a/chenyme)
-
-<img src="https://winc.si/sponsor/wechat.jpg" alt="WeChat Pay QR code" width="220">
-
-</details>
-
-For company or infrastructure sponsorship, write to [support@deeix.com](mailto:support@deeix.com) or [chenyme03@gmail.com](mailto:chenyme03@gmail.com).
-
-Windows code signing is provided by [SignPath.io](https://signpath.io), with a certificate by the [SignPath Foundation](https://signpath.org). See our [Code Signing Policy](.github/SECURITY.md#code-signing-policy).
-
-Want to be listed as a sponsor? Email [support@deeix.com](mailto:support@deeix.com) your name, and a message if you like.
-
-## Contact
-
-- Website: [winc.si](https://winc.si)
-- Email: [support@deeix.com](mailto:support@deeix.com)
-- Telegram: [t.me/deeix_chat](https://t.me/deeix_chat)
-- Discord: [discord.gg/6jd567tUkH](https://discord.gg/6jd567tUkH)
-- QQ group: 260867503
-- X: [@DEEIX_AI](https://x.com/DEEIX_AI)
-
-<img src="./.github/assets/qq-group.jpg" alt="QR code for QQ group 260867503" width="200" />
-
-## Links
-
-- [CPUI](https://github.com/DEEIX-AI/cpui)
-- [Rust](https://www.rust-lang.org)
-- [DEEIX AI](https://deeix.com)
-- [LINUX DO](https://linux.do)
-
-## License
-
-winc is licensed under the [GNU General Public License, version 3](LICENSE) or (at your option) any later version. Versions before 0.2.0 were released under the Apache License, Version 2.0. See [NOTICE](NOTICE).
+- Phát hành theo [GNU General Public License v3](./LICENSE) hoặc phiên bản mới hơn (GPL-3.0-or-later). Các phiên bản trước 0.2.0 của Winc gốc từng dùng Apache License 2.0; xem [`NOTICE`](./NOTICE).
+- Dự án gốc: **Winc** bởi [DEEIX AI](https://github.com/DEEIX-AI/Winc) — trang chủ [winc.si](https://winc.si).
+- README tiếng Trung của dự án gốc: [`README.zh-CN.md`](./README.zh-CN.md).
